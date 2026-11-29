@@ -11,7 +11,13 @@ import {
   createAurora, createKarstCloudSea, BirdFlocks,
   DynamicGrassField, Tower, TOWER_DEFS, REVEAL_RADIUS, START_POS, COLORS,
 } from './world';
-import { Player, type WorldQuery } from './player';
+import {
+  Player,
+  AERO_SWEET_MIN,
+  AERO_SWEET_MAX,
+  AERO_STALL_THRESHOLD,
+  type WorldQuery,
+} from './player';
 import { Input } from './input';
 import { GameMap } from './map';
 import { NatureAudio } from './audio';
@@ -355,6 +361,9 @@ const world: WorldQuery = {
     let s = 0;
     for (const u of updrafts) s = Math.max(s, u.strength(x, y, z));
     return s;
+  },
+  surface(x, z, fx, fz, out) {
+    return terrain.surfaceProfile(x, z, fx, fz, out);
   },
 };
 
@@ -787,6 +796,7 @@ function applySave() {
   updrafts.forEach((u) => { if (u.towerIndex >= 0) u.active = false; });
   orbs.defs.forEach((d, i) => { orbs.setCollected(i, false); if (d.kind === 'reward') orbs.hide(i); });
   courses.forEach((c) => { c.discovered = false; c.setDone(false); });
+  courseDoneAt.clear();
   tipsShown.clear();
   visitedBiomes.clear();
   capturedMoments.clear();
@@ -842,7 +852,7 @@ function save() {
     activated: towers.filter((t) => t.activated).map((t) => t.index),
     pos: [player.pos.x, player.pos.y, player.pos.z],
     orbs: orbs.collected.flatMap((c, i) => (c ? [i] : [])),
-    courses: courses.filter((c) => c.done).map((c) => c.id),
+    courses: courses.filter((c) => c.done || c.everDone).map((c) => c.id),
     discoveredCourses: courses.filter((c) => c.discovered).map((c) => c.id),
     tips: [...tipsShown],
     explored: gameMap.serializeTrail(),
@@ -897,7 +907,7 @@ courses.forEach((c) => {
     el,
     bearing: () => Math.atan2(c.anchor.x - player.pos.x, -(c.anchor.z - player.pos.z)),
     alpha: () => {
-      if (c.done || !c.discovered) return 0;
+      if (c.done || c.everDone || !c.discovered) return 0;
       const d = Math.hypot(c.anchor.x - player.pos.x, c.anchor.z - player.pos.z);
       return smoothstep(260, 120, d) * 0.9;
     },
@@ -972,7 +982,7 @@ function updateMapStats() {
   const n = towers.filter((t) => t.activated).length;
   const w = wonders.filter((x) => x.discovered).length;
   const m = capturedMoments.size;
-  const c = courses.filter((c) => c.done).length;
+  const c = courses.filter((c) => c.done || c.everDone).length;
   $('ms-tower').textContent = `${n}/${towers.length}`;
   $('ms-orb').textContent = `${orbs.count}/${orbs.total}`;
   $('ms-wonder').textContent = `${w}/${wonders.length}`;
@@ -1406,6 +1416,44 @@ player.events = {
     staminaForceT = 0.85;
     sparkles.burst(new THREE.Vector3(player.pos.x, player.pos.y + 1.4, player.pos.z), 18, '#8dff9a', 4.5, 0.4, 0.8, 0.2);
   },
+  sonicSnap: (isSweet) => {
+    audio.playSonicSnap(isSweet);
+    fovKick += isSweet ? 8.5 : 4.5;
+    if (isSweet) shake = Math.max(shake, 0.14);
+    sparkles.burst(
+      tmpV.set(player.pos.x, player.pos.y + 1.8, player.pos.z),
+      isSweet ? 32 : 16,
+      isSweet ? '#ffd86b' : '#aef6ff',
+      isSweet ? 9.5 : 6.0,
+      isSweet ? 0.55 : 0.38,
+      0.85,
+      0.4,
+    );
+  },
+  wingStall: () => {
+    audio.playWingStall();
+    fovKick -= 6;
+    shake = Math.max(shake, 0.28);
+    sparkles.burst(tmpV.set(player.pos.x, player.pos.y + 2.2, player.pos.z), 26, '#ff6d3a', 8, 0.45, 0.75, 4);
+  },
+  hydroSkip: (count) => {
+    audio.playHydroSkip(count);
+    fovKick += 3.2 + count * 0.8;
+    shake = Math.max(shake, 0.05);
+    const wp = tmpV.set(player.pos.x, WATER_LEVEL + 0.15, player.pos.z);
+    sparkles.splash(wp, 16 + count * 3, 4.5 + count * 0.7);
+    sparkles.burst(wp, 10, '#8ff7ff', 4.5, 0.35, 0.55, 4);
+  },
+  vault: () => {
+    audio.playVault();
+    fovKick += 5.0;
+    shake = Math.max(shake, 0.06);
+    sparkles.burst(feet(), 18, '#ffd86b', 6.5, 0.45, 0.7, 2);
+    dust.dust(feet(), 10, 2.8);
+  },
+  surfTick: (kind, intensity) => {
+    audio.playSurfGrain(kind === 'snow', intensity);
+  },
 };
 
 let orbCombo = 0;
@@ -1503,6 +1551,8 @@ function spawnRingGuideTrail(from: THREE.Vector3, to: THREE.Vector3) {
   }
 }
 
+const courseDoneAt = new Map<number, number>();
+
 function onCourse(c: RingCourse, ev: CourseEvent) {
   if (!ev) return;
   if (ev.type === 'reveal') {
@@ -1517,7 +1567,15 @@ function onCourse(c: RingCourse, ev: CourseEvent) {
     trialTickAcc = 0;
     audio.playRing(ev.index - 1);
     const passed = c.rings[ev.index - 1];
-    sparkles.burst(passed.p, 26, '#bff8ff', 7, 0.6, 0.9, 0);
+    const boosted = player.applyRingBoost(player.diving);
+    if (boosted) {
+      audio.playRingBoost(true);
+      fovKick += 8.5;
+      shake = Math.max(shake, 0.1);
+      sparkles.burst(passed.p, 42, '#ffe27a', 11, 0.55, 1.0, 0.2);
+    } else {
+      sparkles.burst(passed.p, 26, '#bff8ff', 7, 0.6, 0.9, 0);
+    }
     const nextRing = c.rings[ev.index];
     if (nextRing) spawnRingGuideTrail(passed.p, nextRing.p);
   } else if (ev.type === 'fail') {
@@ -1526,7 +1584,13 @@ function onCourse(c: RingCourse, ev: CourseEvent) {
     sparkles.burst(c.start, 28, '#ffd36a', 5, 0.6, 1.4, -0.5);
   } else if (ev.type === 'complete') {
     activeCourse = null;
+    courseDoneAt.set(c.id, elapsed);
+    const boosted = player.applyRingBoost(player.diving);
     audio.playRing(ev.index - 1);
+    if (boosted) {
+      audio.playRingBoost(true);
+      fovKick += 8.5;
+    }
     window.setTimeout(() => audio.playCourseDone(), 180);
     sparkles.burst(c.end, 95, '#ffe27a', 14, 0.8, 1.8, 1);
     // Vertical golden beacon shimmer highlighting the revealed reward orb
@@ -1539,9 +1603,19 @@ function onCourse(c: RingCourse, ev: CourseEvent) {
         '#fff0a6', 0.55, 1.6, 0, 0.2,
       );
     }
-    orbs.reveal(c.rewardOrb);
+    if (!orbs.collected[c.rewardOrb]) orbs.reveal(c.rewardOrb);
     wakeHud(5000);
     save();
+  }
+}
+
+/** Re-arms completed wind trials when revisiting their summit wind-glyph for endless replay. */
+function tickReplayableCourses() {
+  for (const c of courses) {
+    if (!c.done) continue;
+    const doneAt = courseDoneAt.get(c.id) ?? -999;
+    if (elapsed - doneAt < 3.5) continue;
+    if (player.pos.distanceTo(c.anchor) < 22) c.rearmReplay();
   }
 }
 
@@ -1582,7 +1656,7 @@ function updateTrialHud(dt: number) {
 
 function checkEverything() {
   if (everythingShown) return;
-  if (orbs.count === orbs.total && courses.every((c) => c.done) && towers.every((t) => t.activated)) {
+  if (orbs.count === orbs.total && courses.every((c) => c.done || c.everDone) && towers.every((t) => t.activated)) {
     everythingShown = true;
     window.setTimeout(() => {
       audio.playAllDone();
@@ -1594,20 +1668,96 @@ function checkEverything() {
   }
 }
 
-// Continuous effects: wind trails, sprint dust, swim ripples, morphing buttons & wordless cues
+// Continuous effects: wind trails, skim spray, slope surf debris, swim ripples, morphing buttons & wordless cues
 const tipL = new THREE.Vector3(), tipR = new THREE.Vector3();
 let dustAcc = 0;
+let kineticFxAcc = 0;
 let inUpdraft = false;
 function updatePlayerFx(dt: number) {
   const sp = player.speedXZ;
   if (player.gliding && sp > 5) {
     player.model.updateMatrixWorld();
-    tipL.set(1.85, 2.35, -0.6); tipR.set(-1.85, 2.35, -0.6);
+    tipL.set(1.88, 2.35, -0.6); tipR.set(-1.88, 2.35, -0.6);
     player.model.localToWorld(tipL); player.model.localToWorld(tipR);
-    const c = player.diving ? '#ffffff' : '#e8fbff';
-    sparkles.spawn(tipL.x, tipL.y, tipL.z, 0, 0, 0, c, 0.22, 0.55);
-    sparkles.spawn(tipR.x, tipR.y, tipR.z, 0, 0, 0, c, 0.22, 0.55);
+    const isNearStall = player.aeroLoad > AERO_STALL_THRESHOLD - 0.16;
+    const isSweet = player.aeroLoad >= AERO_SWEET_MIN && player.aeroLoad <= AERO_SWEET_MAX;
+    const c = isNearStall
+      ? '#ff6a33'
+      : (isSweet || player.ringBoostT > 0)
+        ? '#ffe27a'
+        : player.skimFactor > 0.18
+          ? '#b8f8ff'
+          : player.diving
+            ? '#ffffff'
+            : '#e8fbff';
+    const sz = 0.22 + player.skimFactor * 0.18 + (isSweet || player.ringBoostT > 0 ? 0.12 : 0);
+    const life = player.skimFactor > 0.18 || isSweet ? 0.65 : 0.55;
+    sparkles.spawn(tipL.x, tipL.y, tipL.z, 0, 0.15, 0, c, sz, life);
+    sparkles.spawn(tipR.x, tipR.y, tipR.z, 0, 0.15, 0, c, sz, life);
   }
+
+  // Ground-effect ploughing spray directly beneath low-altitude skimming glider
+  if (player.gliding && player.skimFactor > 0.2) {
+    const g = world.ground(player.pos.x, player.pos.z, player.pos.y);
+    const overWater = g < WATER_LEVEL;
+    const sy = Math.max(g, WATER_LEVEL) + 0.14;
+    const rx = Math.cos(player.facing), rz = -Math.sin(player.facing);
+    kineticFxAcc += dt * (18 * player.skimFactor);
+    while (kineticFxAcc >= 1) {
+      kineticFxAcc -= 1;
+      const side = (Math.random() < 0.5 ? -1 : 1) * (0.6 + Math.random() * 1.1);
+      if (overWater) {
+        sparkles.spawn(
+          player.pos.x + rx * side, sy, player.pos.z + rz * side,
+          rx * side * 2.6, 1.4 + Math.random() * 1.4, rz * side * 2.6,
+          '#d6f7ff', 0.42, 0.55, 7, 1.2,
+        );
+      } else {
+        const col = curBiomeWeights[5] > 0.4 ? '#f0f7ff' : curBiomeWeights[2] > 0.4 ? '#d97b4c' : '#cde6a8';
+        dust.spawn(
+          player.pos.x + rx * side, sy, player.pos.z + rz * side,
+          rx * side * 2.2, 0.9 + Math.random() * 1.0, rz * side * 2.2,
+          col, 0.48, 0.5, 0.4, 2.2, 1.1,
+        );
+      }
+    }
+  } else if (player.surfKind !== 'none' && player.grounded) {
+    // Snow powder plumes or rolling canyon red-sandstone scree while surfing steep slopes
+    const isSnow = player.surfKind === 'snow';
+    const col = isSnow ? '#f2f9ff' : '#d47146';
+    kineticFxAcc += dt * (14 + sp * 0.9);
+    while (kineticFxAcc >= 1) {
+      kineticFxAcc -= 1;
+      dust.spawn(
+        player.pos.x + (Math.random() - 0.5) * 0.9,
+        player.pos.y + 0.18,
+        player.pos.z + (Math.random() - 0.5) * 0.9,
+        -player.vel.x * 0.22 + (Math.random() - 0.5) * 2.2,
+        1.1 + Math.random() * 1.6,
+        -player.vel.z * 0.22 + (Math.random() - 0.5) * 2.2,
+        col,
+        isSnow ? 0.58 : 0.44,
+        0.55 + Math.random() * 0.35,
+        isSnow ? 1.8 : 11.5,
+        1.8,
+        isSnow ? 1.3 : 0.3,
+      );
+    }
+  } else if (player.areteActive && player.grounded) {
+    // Crisp wind wisps along triangular knife-edge ridges
+    kineticFxAcc += dt * 16;
+    while (kineticFxAcc >= 1) {
+      kineticFxAcc -= 1;
+      sparkles.spawn(
+        player.pos.x, player.pos.y + 0.3, player.pos.z,
+        (Math.random() - 0.5) * 1.4, 0.9, (Math.random() - 0.5) * 1.4,
+        '#e6fbff', 0.28, 0.45,
+      );
+    }
+  } else {
+    kineticFxAcc = 0;
+  }
+
   dustAcc += dt;
   if (player.sprinting && player.grounded && dustAcc > 0.09) {
     dustAcc = 0;
@@ -1631,7 +1781,7 @@ function updatePlayerFx(dt: number) {
   }
 
   // Morph touch jump / sprint buttons contextually so actions are self-evident
-  const canOpenGlide = player.mode === 'air' && player.airHeight > 2.0 && !player.exhausted && state === 'play';
+  const canOpenGlide = player.mode === 'air' && !player.stalled && player.airHeight > 2.0 && !player.exhausted && state === 'play';
   const isClimb = player.climbing && state === 'play';
   const isGlide = player.gliding && state === 'play';
   iconJump.hidden = canOpenGlide || isClimb;
@@ -1843,6 +1993,7 @@ function frame() {
       onOrbs(orbs.update(elapsed, dt, chest, true));
       const courseProbe = introSwoop ? FAR_POS : chest;
       for (const c of courses) onCourse(c, c.update(elapsed, dt, courseProbe, sparkles));
+      tickReplayableCourses();
       orbComboT -= dt;
       updatePlayerFx(dt);
 

@@ -773,6 +773,54 @@ export class NatureAudio {
     this.noiseBurst('bandpass', 500, 1200, 1.2, 0.024, 0.25, 0.02);
   }
 
+  /** Airy sonic snap & rising harmonic bell on aeroelastic dive pull-up. */
+  playSonicSnap(isSweet: boolean) {
+    this.noiseBurst('bandpass', 360, isSweet ? 2200 : 1350, 1.25, isSweet ? 0.1 : 0.065, 0.36, 0.012);
+    this.bell(isSweet ? 587.33 : 440, 0, isSweet ? 0.042 : 0.024, isSweet ? 1.4 : 0.95);
+    if (isSweet) this.bell(880, 0.045, 0.032, 1.55);
+  }
+
+  /** Taut canvas snap & brief low rush when glider overloads into aeroelastic stall. */
+  playWingStall() {
+    this.noiseBurst('bandpass', 1600, 220, 0.95, 0.12, 0.3, 0.004);
+    const ctx = this.ready();
+    if (ctx) this.softTone(ctx, ctx.currentTime, 155, 0.55, 0.042);
+  }
+
+  /** Crisp ascending water-drop bell & skim spray on consecutive hydro-skips. */
+  playHydroSkip(count: number) {
+    const idx = Math.min(PENTA.length - 1, Math.max(0, count - 1));
+    this.bell(PENTA[idx] * 1.5, 0, 0.042, 0.85);
+    this.noiseBurst('bandpass', 1500, 560, 1.6, 0.055, 0.16, 0.006);
+  }
+
+  /** Breezy launch whoosh on momentum vault-jump or slope crest pop. */
+  playVault() {
+    this.noiseBurst('bandpass', 320, 1500, 1.15, 0.075, 0.24, 0.008);
+    this.bell(659.25, 0.015, 0.022, 0.75);
+  }
+
+  /** Explosive airy chord when threading a wind trial ring while diving. */
+  playRingBoost(strong: boolean) {
+    this.noiseBurst('bandpass', 480, strong ? 2800 : 1800, 1.05, strong ? 0.11 : 0.065, 0.38, 0.01);
+    this.bell(880, 0, strong ? 0.045 : 0.028, 1.4);
+    if (strong) this.bell(1318.5, 0.05, 0.034, 1.65);
+  }
+
+  /** Crisp powder-snow hiss or red-sandstone scree grain during steep-slope surfing. */
+  playSurfGrain(isSnow: boolean, intensity: number) {
+    const k = Math.max(0.2, Math.min(1, intensity));
+    this.noiseBurst(
+      'bandpass',
+      isSnow ? 2300 : 1280,
+      isSnow ? 3300 : 720,
+      isSnow ? 1.35 : 2.4,
+      0.028 * k,
+      0.095,
+      0.008,
+    );
+  }
+
   /** Grand warm harmonic bloom when all six shrines are resonated. */
   playAllDone() {
     const ctx = this.ready();

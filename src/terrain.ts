@@ -199,6 +199,44 @@ export class Terrain {
     const gz = (this.height(x, z + e) - this.height(x, z - e)) / (2 * e);
     return 1 / Math.sqrt(1 + gx * gx + gz * gz);
   }
+
+  /**
+   * Samples local slope gradient, knife-edge arête convexity perpendicular to facing,
+   * and biome snow/canyon weights for surface-aware traversal physics (zero Three.js deps).
+   */
+  surfaceProfile(x: number, z: number, facingX: number, facingZ: number, out?: SurfaceProfile): SurfaceProfile {
+    const e = 0.9;
+    const h0 = this.height(x, z);
+    const gx = (this.height(x + e, z) - this.height(x - e, z)) / (2 * e);
+    const gz = (this.height(x, z + e) - this.height(x, z - e)) / (2 * e);
+    const slope = Math.hypot(gx, gz);
+
+    // Ridge convexity perpendicular to the explorer's heading
+    const rx = facingZ;
+    const rz = -facingX;
+    const sideL = h0 - this.height(x + rx * 2.4, z + rz * 2.4);
+    const sideR = h0 - this.height(x - rx * 2.4, z - rz * 2.4);
+    const arete = Math.min(sideL, sideR);
+
+    sampleBiomeWeights(x, z, this.wTmp);
+    const target = out ?? { gx: 0, gz: 0, slope: 0, arete: 0, snowW: 0, canyonW: 0 };
+    target.gx = gx;
+    target.gz = gz;
+    target.slope = slope;
+    target.arete = arete;
+    target.snowW = this.wTmp[5];
+    target.canyonW = this.wTmp[2];
+    return target;
+  }
+}
+
+export interface SurfaceProfile {
+  gx: number;
+  gz: number;
+  slope: number;
+  arete: number;
+  snowW: number;
+  canyonW: number;
 }
 
 export const ISLAND_R = 212;

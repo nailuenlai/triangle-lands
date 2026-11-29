@@ -256,6 +256,7 @@ export class RingCourse {
   next = 0;
   timer = 0;
   done = false;
+  everDone = false;
   discovered = false;
   revealed = false;
   rewardOrb = -1;
@@ -422,6 +423,7 @@ export class RingCourse {
 
   setDone(v: boolean) {
     this.done = v;
+    this.everDone = v;
     this.next = 0;
     this.timer = 0;
     this.revealed = false;
@@ -435,6 +437,20 @@ export class RingCourse {
       r.mesh.visible = false;
     }
     if (v) this.discovered = true;
+  }
+
+  /** Re-arms a completed wind trial for endless replay while keeping everDone true. */
+  rearmReplay() {
+    this.done = false;
+    this.next = 0;
+    this.timer = 0;
+    this.revealed = false;
+    this.revealT = 0;
+    for (const r of this.rings) {
+      r.passT = -1;
+      r.unfold = 0;
+      r.mesh.visible = false;
+    }
   }
 
   private reset(keepRevealed: boolean) {
@@ -479,15 +495,16 @@ export class RingCourse {
     this.glowLevel += (targetGlow - this.glowLevel) * Math.min(1, dt * 4.5);
 
     if (this.done) {
-      this.glyphMat.color.set('#6d8b8c');
-      this.glyphMat.opacity = 0.2;
+      // Completed wind trials stay warmly gilded at the summit glyph to invite endless replays
+      this.glyphMat.color.set('#d4b66a');
+      this.glyphMat.opacity = 0.34;
       this.swirlMesh.visible = false;
       for (const b of this.butterflies) b.root.visible = false;
       return;
     }
 
     const pulse = 0.92 + 0.08 * Math.sin(t * 3.6 + this.id);
-    this.tmpCol.set('#6ea6ae').lerp(COL_GLYPH_ACTIVE, this.glowLevel);
+    this.tmpCol.set(this.everDone ? '#d4b66a' : '#6ea6ae').lerp(COL_GLYPH_ACTIVE, this.glowLevel);
     this.glyphMat.color.copy(this.tmpCol).multiplyScalar(0.85 + this.glowLevel * 0.55 * pulse);
     this.glyphMat.opacity = 0.24 + this.glowLevel * 0.66;
 
@@ -690,6 +707,7 @@ export class RingCourse {
       this.timer = RingCourse.WINDOW;
       if (this.next >= this.rings.length) {
         this.done = true;
+        this.everDone = true;
         ev = { type: 'complete', index: this.next, total: this.rings.length };
       } else {
         ev = { type: this.next === 1 ? 'start' : 'pass', index: this.next, total: this.rings.length };

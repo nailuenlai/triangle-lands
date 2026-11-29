@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { HALF, WATER_LEVEL } from './terrain';
+import { HALF, WATER_LEVEL, smoothstep, type SurfaceProfile } from './terrain';
 import { createCelMaterial, createSubtleOutlineMaterial } from './cel';
 
 export interface WorldQuery {
@@ -7,9 +7,12 @@ export interface WorldQuery {
   collide(p: THREE.Vector3): void;
   /** 0..1 upward wind strength at a point (rising air columns). */
   updraft(x: number, y: number, z: number): number;
+  /** Optional surface gradient, arête convexity, and biome snow/canyon weights. */
+  surface?(x: number, z: number, facingX: number, facingZ: number, out?: SurfaceProfile): SurfaceProfile;
 }
 
 export type Mode = 'ground' | 'air' | 'glide' | 'climb' | 'swim';
+export type SurfKind = 'none' | 'snow' | 'scree';
 
 export interface PlayerControls {
   move: { x: number; y: number };
@@ -28,6 +31,11 @@ export interface PlayerEvents {
   exhausted?(): void;
   recovered?(): void;
   splash?(impact: number): void;
+  sonicSnap?(isSweet: boolean): void;
+  wingStall?(): void;
+  hydroSkip?(count: number): void;
+  vault?(): void;
+  surfTick?(kind: 'snow' | 'scree', intensity: number): void;
 }
 
 const GRAVITY = 28;
@@ -37,14 +45,58 @@ const SPRINT = 13.5;
 const SWIM = 4.2;
 const SWIM_DASH = 8;
 const CLIMB = 3.6;
-const GLIDE_SPEED = 11.5;
+const GLIDE_SPEED = 11.8;
 const GLIDE_SINK = 2.0;
-const DIVE_SPEED = 21;
-const DIVE_SINK = 11;
-const UPDRAFT_RISE = 14;
+const DIVE_SPEED = 29.5;
+const DIVE_SINK = 13.5;
+const UPDRAFT_RISE = 14.5;
 const MAX_CLIMB_RATIO = 1.35; // rise/run above this blocks walking (cliffs)
 const MANTLE_SLOPE = 0.9;     // gradient below this = you can stand here again
 const SWIM_FLOOR = WATER_LEVEL - 1.1;
+
+// Aeroelastic Wing-Tension & Ground-Effect Skimming (Phase 1 — Aeroelastic Edge)
+const AERO_CHARGE_RATE = 0.74;
+const AERO_DECAY_RATE = 0.26;
+export const AERO_SWEET_MIN = 0.80;
+export const AERO_SWEET_MAX = 1.18;
+export const AERO_STALL_THRESHOLD = 1.24;
+const AERO_STALL_DUR = 0.92;
+const GLIDE_PULL_SPEED_SCALE = 14.0;
+const GLIDE_PULL_LIFT = 9.2;
+const GLIDE_SWEET_BONUS_SPEED = 5.5;
+const GLIDE_SWEET_BONUS_LIFT = 3.6;
+const GLIDE_DRAG = 0.42;
+
+const SKIM_HEIGHT = 3.1;
+const SKIM_TARGET_SPEED = 26.0;
+const SKIM_STAMINA_REGEN = 15.0;
+const SKIM_AERO_GAIN = 0.16;
+
+// Biome Steep-Slope Surfing & Arête Knife-Edge
+const SURF_MIN_SLOPE = 0.38;
+const SURF_MAX_SPEED = 24.5;
+const SURF_ACCEL = 20.0;
+const SURF_TURN_RATE = 3.6;
+const CREST_POP_VY = 5.5;
+const ARETE_MIN_CONVEXITY = 0.72;
+const ARETE_SPEED_BOOST = 0.38;
+
+// Hydro-Skipping & Landing Momentum Vault
+const SKIP_MIN_SPEED = 13.2;
+const SKIP_MAX_DOWN_VY = -17.5;
+const SKIP_CARRY = 0.90;
+const SKIP_BASE_BOUNCE = 5.8;
+const SKIP_ESCALATION = 0.6;
+const SKIP_MAX_COUNT = 6;
+const LAND_CARRY = 0.76;
+const VAULT_WINDOW = 0.36;
+const VAULT_VY = 13.4;
+const VAULT_SPEED_MUL = 1.08;
+
+// Wind Trial Dive-Thread Ring Boost
+const RING_BOOST_SPEED = 10.0;
+const RING_BOOST_LIFT = 4.8;
+const RING_BOOST_STAMINA = 24;
 
 // Stamina costs (per second unless noted)
 const COST_SPRINT = 15;
@@ -75,6 +127,19 @@ export class Player {
   /** Uphill direction while climbing (wall normal, flattened & inverted). */
   readonly wallDir = new THREE.Vector2(0, 1);
 
+  /** Aeroelastic wing load (0..1.32); sweet spot 0.80..1.18, stall >= 1.24. */
+  aeroLoad = 0;
+  /** 0..1 proximity strength of low-altitude ground-effect skimming. */
+  skimFactor = 0;
+  /** Active biome steep-slope surf type ('snow' | 'scree' | 'none'). */
+  surfKind: SurfKind = 'none';
+  /** True while riding a sharp triangular mountain arête ridge. */
+  areteActive = false;
+  /** Consecutive water hydro-skips in the current air chain. */
+  skipCount = 0;
+  /** Remaining duration (s) of dive-thread wind ring boost. */
+  ringBoostT = 0;
+
   private regenDelay = 0;
   private airTime = 0;
   private jumpBuffer = 0;
@@ -90,6 +155,24 @@ export class Player {
   private lastFacing = 0;
   private climbSlope = 1.5;
 
+  // Aeroelastic, surfing, hydro-skip & vault internal timers
+  private wasDiving = false;
+  private stallT = 0;
+  private zoomBoostT = 0;
+  private prevSurfSlope = 0;
+  private areteSway = 0;
+  private skipCooldown = 0;
+  private lastAirSpeedXZ = 0;
+  private vaultWindow = 0;
+  private surfAudioAcc = 0;
+  private animTime = 0;
+
+  private readonly surfTmp: SurfaceProfile = { gx: 0, gz: 0, slope: 0, arete: 0, snowW: 0, canyonW: 0 };
+  private readonly colStrBase = new THREE.Color('#5a4630');
+  private readonly colStrWarn = new THREE.Color('#ff8c38');
+  private readonly colStrCrit = new THREE.Color('#ff2e1a');
+  private readonly colStrTmp = new THREE.Color();
+
   private body: THREE.Group;
   private armL: THREE.Group;
   private armR: THREE.Group;
@@ -97,6 +180,7 @@ export class Player {
   private footR: THREE.Mesh;
   private tail: THREE.Mesh;
   private glider: THREE.Group;
+  private gliderStringsMat: THREE.LineBasicMaterial;
 
   constructor() {
     const cloak = createCelMaterial({
@@ -190,13 +274,14 @@ export class Player {
     const inner = new THREE.Mesh(wing, stripe);
     inner.scale.setScalar(0.5);
     inner.position.set(0, 0.03, 0.12);
+    this.gliderStringsMat = new THREE.LineBasicMaterial({ color: '#5a4630', transparent: true, opacity: 0.72 });
     const strings = new THREE.LineSegments(
       new THREE.BufferGeometry().setFromPoints([
         new THREE.Vector3(-1.85, -0.2, -0.62), new THREE.Vector3(-0.3, -1.3, 0),
         new THREE.Vector3(1.85, -0.2, -0.62), new THREE.Vector3(0.3, -1.3, 0),
         new THREE.Vector3(0, 0.1, 1.1), new THREE.Vector3(0, -1.3, 0.05),
       ]),
-      new THREE.LineBasicMaterial({ color: '#5a4630', transparent: true, opacity: 0.72 }),
+      this.gliderStringsMat,
     );
     this.glider.add(wingMesh, inner, strings);
     this.glider.position.set(0, 2.55, 0);
@@ -223,6 +308,7 @@ export class Player {
   get swimming() { return this.mode === 'swim'; }
   get gliding() { return this.mode === 'glide'; }
   get climbing() { return this.mode === 'climb'; }
+  get stalled() { return this.stallT > 0; }
   get speedXZ() { return Math.hypot(this.vel.x, this.vel.z); }
 
   /** Reset to a standing state (used on load / respawn). */
@@ -234,6 +320,38 @@ export class Player {
     this.gliderS = 0;
     this.stamina = this.staminaMax;
     this.exhausted = false;
+    this.aeroLoad = 0;
+    this.wasDiving = false;
+    this.stallT = 0;
+    this.zoomBoostT = 0;
+    this.skimFactor = 0;
+    this.ringBoostT = 0;
+    this.surfKind = 'none';
+    this.prevSurfSlope = 0;
+    this.areteActive = false;
+    this.skipCount = 0;
+    this.skipCooldown = 0;
+    this.lastAirSpeedXZ = 0;
+    this.vaultWindow = 0;
+    this.gliderStringsMat.color.copy(this.colStrBase);
+    this.glider.rotation.set(0, 0, 0);
+    this.body.rotation.set(0, 0, 0);
+  }
+
+  /** Surge forward & refill stamina when threading a wind trial ring while diving. */
+  applyRingBoost(isDiveThread: boolean): boolean {
+    if (!isDiveThread) return false;
+    const fx = Math.sin(this.facing);
+    const fz = Math.cos(this.facing);
+    const boosted = Math.max(this.speedXZ + RING_BOOST_SPEED, 18.5);
+    this.vel.x = fx * boosted;
+    this.vel.z = fz * boosted;
+    this.vel.y = Math.max(this.vel.y, RING_BOOST_LIFT);
+    this.stamina = Math.min(this.staminaMax, this.stamina + RING_BOOST_STAMINA);
+    this.exhausted = false;
+    this.ringBoostT = 0.95;
+    this.aeroLoad = Math.min(AERO_SWEET_MAX * 0.9, this.aeroLoad * 0.45);
+    return true;
   }
 
   private canUseStamina() { return !this.exhausted && this.stamina > 0; }
@@ -263,6 +381,11 @@ export class Player {
     this.mode = 'climb';
     this.vel.set(0, 0, 0);
     this.leapT = 0;
+    this.surfKind = 'none';
+    this.areteActive = false;
+    this.skimFactor = 0;
+    this.wasDiving = false;
+    this.skipCount = 0;
     this.events.climbStart?.();
   }
 
@@ -272,9 +395,12 @@ export class Player {
     this.vel.y = vy;
     this.airTime = 0;
     this.usedAirJump = false;
+    this.wasDiving = false;
+    this.skimFactor = 0;
   }
 
   update(dt: number, c: PlayerControls, camYaw: number, world: WorldQuery) {
+    this.animTime += dt;
     const sinY = Math.sin(camYaw), cosY = Math.cos(camYaw);
     const dx = -sinY * c.move.y + cosY * c.move.x;
     const dz = -cosY * c.move.y - sinY * c.move.x;
@@ -283,6 +409,16 @@ export class Player {
     this.sprinting = false;
     this.diving = false;
     this.lastFacing = this.facing;
+
+    if (this.stallT > 0) this.stallT = Math.max(0, this.stallT - dt);
+    if (this.zoomBoostT > 0) this.zoomBoostT = Math.max(0, this.zoomBoostT - dt);
+    if (this.ringBoostT > 0) this.ringBoostT = Math.max(0, this.ringBoostT - dt);
+    if (this.skipCooldown > 0) this.skipCooldown = Math.max(0, this.skipCooldown - dt);
+    if (this.vaultWindow > 0) this.vaultWindow = Math.max(0, this.vaultWindow - dt);
+
+    if (this.mode === 'air' || this.mode === 'glide') {
+      this.lastAirSpeedXZ = Math.max(this.lastAirSpeedXZ * (1 - dt * 0.5), this.speedXZ);
+    }
 
     if (c.jump) this.jumpBuffer = 0.14;
     else this.jumpBuffer = Math.max(0, this.jumpBuffer - dt);
@@ -299,7 +435,7 @@ export class Player {
     const maxR = HALF - 12;
     if (r > maxR) { this.pos.x *= maxR / r; this.pos.z *= maxR / r; }
 
-    // Stamina regeneration (only when standing on solid ground)
+    // Stamina regeneration (standing/surfing on solid ground when not sprinting)
     if (this.mode === 'ground' && !this.sprinting) {
       this.regenDelay -= dt;
       if (this.regenDelay <= 0) {
@@ -316,15 +452,79 @@ export class Player {
     this.syncModel(mag, g, dt);
   }
 
-  // ---------------------------------------------------------------- Ground
+  // ---------------------------------------------------------------- Ground & Biome Slope Surfing
   private updateGround(dt: number, c: PlayerControls, mag: number, nx: number, nz: number, world: WorldQuery) {
+    this.aeroLoad = Math.max(0, this.aeroLoad - dt * 1.4);
+    this.skimFactor = 0;
+    this.wasDiving = false;
+
+    // Momentum Vault Jump within short window after fast landing
+    if (this.jumpBuffer > 0 && this.vaultWindow > 0 && this.speedXZ > 10.5) {
+      this.jumpBuffer = 0;
+      this.vaultWindow = 0;
+      this.surfKind = 'none';
+      this.areteActive = false;
+      this.toAir(VAULT_VY);
+      this.vel.x *= VAULT_SPEED_MUL;
+      this.vel.z *= VAULT_SPEED_MUL;
+      this.usedAirJump = true;
+      this.squash = -0.4; this.squashV = 0;
+      this.events.vault?.();
+      return;
+    }
+
+    // Surface profile for snow/sandstone steep-slope surfing and knife-edge arête ridges
+    const surf = world.surface?.(this.pos.x, this.pos.z, Math.sin(this.facing), Math.cos(this.facing), this.surfTmp);
+    if (surf) {
+      const isSnow = surf.snowW > 0.32;
+      const isCanyon = surf.canyonW > 0.32;
+      const canSurf = (isSnow || isCanyon) && surf.slope >= SURF_MIN_SLOPE && surf.slope < 1.38;
+
+      if (canSurf) {
+        const downX = -surf.gx / Math.max(surf.slope, 1e-4);
+        const downZ = -surf.gz / Math.max(surf.slope, 1e-4);
+        const moveX = mag > 1e-4 ? nx : Math.sin(this.facing);
+        const moveZ = mag > 1e-4 ? nz : Math.cos(this.facing);
+        const downhillDot = moveX * downX + moveZ * downZ;
+        if (downhillDot > 0.18 || (this.surfKind !== 'none' && this.speedXZ > 9.5)) {
+          this.updateSlopeSurf(dt, c, mag, moveX, moveZ, downX, downZ, surf, isSnow ? 'snow' : 'scree', world);
+          return;
+        }
+      }
+
+      // Crest Pop when launching out of fast slope surf over a convex ridge drop
+      if (this.surfKind !== 'none' && this.speedXZ > 13.5 && this.prevSurfSlope - surf.slope > 0.25) {
+        this.surfKind = 'none';
+        this.areteActive = false;
+        this.toAir(CREST_POP_VY);
+        this.usedAirJump = true;
+        this.events.vault?.();
+        return;
+      }
+    }
+
+    this.surfKind = 'none';
+
+    // Knife-edge triangular arête ridge boost (free sprint stamina + extra speed)
+    const onArete = !!surf && surf.arete > ARETE_MIN_CONVEXITY && this.speedXZ > 5.5;
+    this.areteActive = onArete;
+    if (onArete) this.areteSway += dt * 7.5;
+
     let speed = RUN;
     if (this.exhausted) speed = RUN * 0.55;
-    else if (c.sprint && mag > 0.2 && this.spend(COST_SPRINT * dt)) { speed = SPRINT; this.sprinting = true; }
+    else if (c.sprint && mag > 0.2 && (onArete || this.spend(COST_SPRINT * dt))) {
+      speed = SPRINT;
+      this.sprinting = true;
+    }
+    if (onArete && !this.exhausted) speed *= 1 + ARETE_SPEED_BOOST;
 
     const k = Math.min(1, dt * (mag > 0.05 ? 12 : 16));
-    this.vel.x += (nx * speed * mag - this.vel.x) * k;
-    this.vel.z += (nz * speed * mag - this.vel.z) * k;
+    // Preserve high landing carry momentum gracefully during the short vault window
+    const targetVx = nx * speed * mag;
+    const targetVz = nz * speed * mag;
+    const decelK = this.vaultWindow > 0 && this.speedXZ > speed ? Math.min(1, dt * 2.2) : k;
+    this.vel.x += (targetVx - this.vel.x) * decelK;
+    this.vel.z += (targetVz - this.vel.z) * decelK;
 
     const v = Math.hypot(this.vel.x, this.vel.z);
     if (v > 0.02) {
@@ -379,8 +579,98 @@ export class Player {
     this.vel.y = 0;
   }
 
+  private updateSlopeSurf(
+    dt: number,
+    c: PlayerControls,
+    mag: number,
+    nx: number,
+    nz: number,
+    downX: number,
+    downZ: number,
+    surf: SurfaceProfile,
+    kind: 'snow' | 'scree',
+    world: WorldQuery,
+  ) {
+    this.surfKind = kind;
+    this.prevSurfSlope = surf.slope;
+    this.areteActive = false;
+
+    const steerX = downX * 0.72 + nx * 0.45 * (mag > 0.1 ? mag : 0);
+    const steerZ = downZ * 0.72 + nz * 0.45 * (mag > 0.1 ? mag : 0);
+    const slen = Math.max(1e-4, Math.hypot(steerX, steerZ));
+    const txDir = steerX / slen;
+    const tzDir = steerZ / slen;
+
+    const targetSp = Math.min(SURF_MAX_SPEED, 12.5 + surf.slope * 15.5 + (c.sprint ? 2.5 : 0));
+    const curSp = Math.max(9.5, this.speedXZ);
+    const nextSp = Math.min(SURF_MAX_SPEED, curSp + (targetSp - curSp) * Math.min(1, dt * (SURF_ACCEL * 0.14)));
+
+    const curYaw = this.speedXZ > 0.5 ? Math.atan2(this.vel.x, this.vel.z) : Math.atan2(txDir, tzDir);
+    const steerYaw = curYaw + wrapAngle(Math.atan2(txDir, tzDir) - curYaw) * Math.min(1, dt * SURF_TURN_RATE);
+    this.vel.x = Math.sin(steerYaw) * nextSp;
+    this.vel.z = Math.cos(steerYaw) * nextSp;
+
+    this.pos.x += this.vel.x * dt;
+    this.pos.z += this.vel.z * dt;
+    world.collide(this.pos);
+
+    const sp = this.speedXZ;
+    if (sp > 0.5) {
+      const diff = wrapAngle(Math.atan2(this.vel.x, this.vel.z) - this.facing);
+      this.facing += diff * Math.min(1, dt * 8);
+    }
+
+    if (this.jumpBuffer > 0) {
+      this.jumpBuffer = 0;
+      this.surfKind = 'none';
+      this.toAir(11.4 + Math.min(4.0, sp * 0.14));
+      this.usedAirJump = true;
+      this.squash = -0.35; this.squashV = 0;
+      this.events.vault?.();
+      return;
+    }
+
+    const g = world.ground(this.pos.x, this.pos.z, this.pos.y);
+    if (g < WATER_LEVEL - 0.15) {
+      if (sp >= SKIP_MIN_SPEED && this.skipCount < SKIP_MAX_COUNT) {
+        this.surfKind = 'none';
+        this.performHydroSkip(false);
+      } else if (g < SWIM_FLOOR) {
+        this.surfKind = 'none';
+        this.mode = 'swim';
+        this.pos.y = SWIM_FLOOR;
+        this.vel.y = 0;
+      } else {
+        this.pos.y = g;
+        this.vel.y = 0;
+      }
+      return;
+    }
+    if (this.pos.y - g > 1.35) {
+      this.surfKind = 'none';
+      this.toAir(0);
+      return;
+    }
+
+    this.pos.y = g;
+    this.vel.y = 0;
+
+    this.surfAudioAcc += dt;
+    if (this.surfAudioAcc > 0.11) {
+      this.surfAudioAcc = 0;
+      this.events.surfTick?.(kind, Math.min(1, sp / 20));
+    }
+  }
+
   // ---------------------------------------------------------------- Swim
   private updateSwim(dt: number, c: PlayerControls, mag: number, nx: number, nz: number, world: WorldQuery) {
+    this.surfKind = 'none';
+    this.areteActive = false;
+    this.skimFactor = 0;
+    this.wasDiving = false;
+    this.skipCount = 0;
+    this.aeroLoad = Math.max(0, this.aeroLoad - dt * 1.2);
+
     let speed = this.exhausted ? SWIM * 0.6 : SWIM;
     if (c.sprint && mag > 0.2 && !this.exhausted && this.spend(COST_SWIM_DASH * dt)) { speed = SWIM_DASH; this.sprinting = true; }
     const k = Math.min(1, dt * 5);
@@ -410,33 +700,129 @@ export class Player {
     this.vel.y = 0;
   }
 
-  // ---------------------------------------------------------------- Air & Glide
+  // ---------------------------------------------------------------- Air, Aeroelastic Glide & Hydro-Skip
+  private performHydroSkip(fromGlide: boolean) {
+    if (fromGlide) {
+      this.events.glideClose?.();
+      this.mode = 'air';
+      this.diving = false;
+      this.wasDiving = false;
+      this.skimFactor = 0;
+    } else {
+      this.mode = 'air';
+    }
+    this.skipCount += 1;
+    this.skipCooldown = 0.16;
+    this.airTime = 0;
+    this.usedAirJump = true;
+    this.pos.y = WATER_LEVEL + 0.3;
+    this.vel.x *= SKIP_CARRY;
+    this.vel.z *= SKIP_CARRY;
+    this.vel.y = SKIP_BASE_BOUNCE + SKIP_ESCALATION * (this.skipCount - 1);
+    this.events.hydroSkip?.(this.skipCount);
+  }
+
   private updateAir(dt: number, c: PlayerControls, mag: number, nx: number, nz: number, world: WorldQuery) {
     this.airTime += dt;
+    this.surfKind = 'none';
+    this.areteActive = false;
     const gHere = world.ground(this.pos.x, this.pos.z, this.pos.y);
-    const height = this.pos.y - Math.max(gHere, SWIM_FLOOR);
+    const height = Math.max(0, this.pos.y - Math.max(gHere, WATER_LEVEL));
 
     if (this.mode === 'glide') {
       const dive = c.sprint;
       this.diving = dive;
-      const sp = dive ? DIVE_SPEED : GLIDE_SPEED;
       const fx = mag > 0.1 ? nx : Math.sin(this.facing);
       const fz = mag > 0.1 ? nz : Math.cos(this.facing);
-      const amt = mag > 0.1 ? Math.max(0.55, mag) : 0.5;
-      const k = Math.min(1, dt * (dive ? 1.6 : 2.2));
-      this.vel.x += (fx * sp * amt - this.vel.x) * k;
-      this.vel.z += (fz * sp * amt - this.vel.z) * k;
-      const up = world.updraft(this.pos.x, this.pos.y, this.pos.z);
-      let target = dive ? -DIVE_SINK : -GLIDE_SINK;
-      if (up > 0.01 && !dive) target = Math.max(target, UPDRAFT_RISE * up);
-      this.vel.y += (target - this.vel.y) * Math.min(1, dt * (up > 0.01 ? 2.4 : 3.2));
-      const diff = wrapAngle(Math.atan2(fx, fz) - this.facing);
-      this.facing += diff * Math.min(1, dt * 3.5);
+      const curSp = Math.max(10.5, this.speedXZ);
 
-      if (!dive && !this.spend(COST_GLIDE * dt)) this.toAir(this.vel.y);
-      else if (c.jump) { this.jumpBuffer = 0; this.toAir(this.vel.y); }
+      // 1. Pull-up momentum conversion (dive -> glide release)
+      if (this.wasDiving && !dive && this.aeroLoad > 0.22) {
+        const inSweet = this.aeroLoad >= AERO_SWEET_MIN && this.aeroLoad <= AERO_SWEET_MAX;
+        const pullSp = curSp + this.aeroLoad * GLIDE_PULL_SPEED_SCALE * 0.38 + (inSweet ? GLIDE_SWEET_BONUS_SPEED : 0);
+        const cappedSp = Math.min(DIVE_SPEED + 5, Math.max(curSp, pullSp));
+        this.vel.x = fx * cappedSp;
+        this.vel.z = fz * cappedSp;
+        this.vel.y = Math.max(this.vel.y, this.aeroLoad * GLIDE_PULL_LIFT + (inSweet ? GLIDE_SWEET_BONUS_LIFT : 0));
+        this.zoomBoostT = inSweet ? 1.1 : 0.72;
+        this.aeroLoad *= 0.28;
+        this.events.sonicSnap?.(inSweet);
+      }
+      this.wasDiving = dive;
+
+      // 2. Diving charge & aeroelastic overload stall collapse
+      if (dive) {
+        this.aeroLoad = Math.min(1.32, this.aeroLoad + AERO_CHARGE_RATE * dt);
+        const diveSp = curSp + (DIVE_SPEED - curSp) * Math.min(1, dt * 2.1);
+        const curYaw = this.speedXZ > 0.5 ? Math.atan2(this.vel.x, this.vel.z) : this.facing;
+        const steerYaw = curYaw + wrapAngle(Math.atan2(fx, fz) - curYaw) * Math.min(1, dt * 2.8);
+        this.vel.x = Math.sin(steerYaw) * diveSp;
+        this.vel.z = Math.cos(steerYaw) * diveSp;
+        this.vel.y += (-DIVE_SINK - this.vel.y) * Math.min(1, dt * 3.1);
+        this.skimFactor = 0;
+
+        if (this.aeroLoad >= AERO_STALL_THRESHOLD) {
+          this.stallT = AERO_STALL_DUR;
+          this.aeroLoad = 0;
+          this.diving = false;
+          this.toAir(Math.min(this.vel.y, -5));
+          this.events.wingStall?.();
+          return;
+        }
+      } else {
+        // 3. Ground-effect skimming (< SKIM_HEIGHT) & momentum-preserving cruise
+        const isSkim = height < SKIM_HEIGHT && curSp > 9.5;
+        const rawSkim = isSkim ? smoothstep(SKIM_HEIGHT, 0.65, height) : 0;
+        this.skimFactor += (rawSkim - this.skimFactor) * Math.min(1, dt * 7);
+
+        if (this.skimFactor > 0.08) {
+          this.aeroLoad = Math.min(AERO_SWEET_MAX * 0.94, this.aeroLoad + SKIM_AERO_GAIN * this.skimFactor * dt);
+        } else {
+          this.aeroLoad = Math.max(0, this.aeroLoad - AERO_DECAY_RATE * dt);
+        }
+
+        const skimSp = GLIDE_SPEED + (SKIM_TARGET_SPEED - GLIDE_SPEED) * this.skimFactor;
+        const desiredSp = curSp < skimSp
+          ? curSp + (skimSp - curSp) * Math.min(1, dt * 3.2)
+          : curSp - (curSp - skimSp) * Math.min(1, dt * GLIDE_DRAG);
+        const curYaw = this.speedXZ > 0.5 ? Math.atan2(this.vel.x, this.vel.z) : this.facing;
+        const steerYaw = curYaw + wrapAngle(Math.atan2(fx, fz) - curYaw) * Math.min(1, dt * (3.0 + this.skimFactor * 1.4));
+        this.vel.x = Math.sin(steerYaw) * desiredSp;
+        this.vel.z = Math.cos(steerYaw) * desiredSp;
+
+        const up = world.updraft(this.pos.x, this.pos.y, this.pos.z);
+        let targetVy = -GLIDE_SINK;
+        if (this.skimFactor > 0.1) targetVy = -0.35 + this.skimFactor * 0.65;
+        if (this.ringBoostT > 0) targetVy = Math.max(targetVy, 2.2);
+        if (up > 0.01) targetVy = Math.max(targetVy, UPDRAFT_RISE * up);
+
+        if (this.vel.y > targetVy && this.zoomBoostT > 0) {
+          this.vel.y -= 11.5 * dt;
+        } else {
+          this.vel.y += (targetVy - this.vel.y) * Math.min(1, dt * (up > 0.01 ? 2.5 : 3.4));
+        }
+
+        // Ground-effect skimming is stamina-free and actively regenerates stamina
+        if (this.skimFactor > 0.2) {
+          if (!this.exhausted) {
+            this.stamina = Math.min(this.staminaMax, this.stamina + SKIM_STAMINA_REGEN * this.skimFactor * dt);
+          }
+        } else if (!this.spend(COST_GLIDE * dt)) {
+          this.toAir(this.vel.y);
+        }
+
+        if (this.mode === 'glide' && c.jump) {
+          this.jumpBuffer = 0;
+          this.toAir(this.vel.y);
+        }
+      }
+
+      const diff = wrapAngle(Math.atan2(fx, fz) - this.facing);
+      this.facing += diff * Math.min(1, dt * 3.8);
     } else {
-      // Air control keeps momentum
+      // Freefall / Air control keeps horizontal momentum
+      this.aeroLoad = Math.max(0, this.aeroLoad - dt * 0.9);
+      this.skimFactor = 0;
       if (mag > 0.1) {
         const cur = Math.hypot(this.vel.x, this.vel.z);
         const sp = Math.max(RUN, cur);
@@ -449,7 +835,7 @@ export class Player {
       this.vel.y -= GRAVITY * dt;
       if (this.vel.y < -40) this.vel.y = -40;
 
-      if (c.jump) {
+      if (c.jump && this.stallT <= 0) {
         if (!this.usedAirJump && this.airTime < 0.13) {
           // Coyote-time jump after walking off a ledge
           this.vel.y = JUMP_V; this.usedAirJump = true; this.jumpBuffer = 0;
@@ -499,6 +885,20 @@ export class Player {
 
     this.pos.y += this.vel.y * dt;
     const g = world.ground(this.pos.x, this.pos.z, this.pos.y);
+
+    // Water contact: high-speed shallow impact triggers hydro-skipping
+    if (g < WATER_LEVEL - 0.15 && this.pos.y <= WATER_LEVEL + 0.32 && this.vel.y < 0) {
+      if (
+        this.skipCooldown <= 0
+        && this.speedXZ >= SKIP_MIN_SPEED
+        && this.vel.y > SKIP_MAX_DOWN_VY
+        && this.skipCount < SKIP_MAX_COUNT
+      ) {
+        this.performHydroSkip(this.mode === 'glide');
+        return;
+      }
+    }
+
     if (g < SWIM_FLOOR && this.pos.y <= SWIM_FLOOR) {
       const impact = -this.vel.y;
       if (this.mode === 'glide') this.events.glideClose?.();
@@ -506,6 +906,7 @@ export class Player {
       this.pos.y = SWIM_FLOOR;
       this.vel.y = 0;
       this.vel.x *= 0.4; this.vel.z *= 0.4;
+      this.skipCount = 0;
       this.events.splash?.(impact);
       return;
     }
@@ -515,19 +916,45 @@ export class Player {
       this.mode = 'ground';
       this.pos.y = g;
       this.vel.y = 0;
+      this.skipCount = 0;
+      this.skimFactor = 0;
+      this.wasDiving = false;
+
+      // Carry horizontal landing momentum & open the Vault-Jump window
+      if (this.lastAirSpeedXZ > 10.5) {
+        const carry = this.lastAirSpeedXZ * LAND_CARRY;
+        const curSp = Math.hypot(this.vel.x, this.vel.z);
+        if (carry > curSp) {
+          this.vel.x = Math.sin(this.facing) * carry;
+          this.vel.z = Math.cos(this.facing) * carry;
+        }
+        this.vaultWindow = VAULT_WINDOW;
+      }
+      this.lastAirSpeedXZ = 0;
+
       this.squash = Math.min(0.55, impact / 38); this.squashV = 0;
       this.events.land?.(impact);
       if (this.jumpBuffer > 0 && impact < 30) {
         this.jumpBuffer = 0;
-        this.toAir(JUMP_V);
-        this.usedAirJump = true;
-        this.events.jump?.();
+        if (this.vaultWindow > 0 && this.speedXZ > 10.5) {
+          this.vaultWindow = 0;
+          this.toAir(VAULT_VY);
+          this.vel.x *= VAULT_SPEED_MUL;
+          this.vel.z *= VAULT_SPEED_MUL;
+          this.usedAirJump = true;
+          this.events.vault?.();
+        } else {
+          this.toAir(JUMP_V);
+          this.usedAirJump = true;
+          this.events.jump?.();
+        }
       }
     }
   }
 
   // ---------------------------------------------------------------- Climb
   private updateClimb(dt: number, c: PlayerControls, cosY: number, sinY: number, world: WorldQuery) {
+    this.aeroLoad = Math.max(0, this.aeroLoad - dt * 1.2);
     const [gx, gz] = this.gradient(world, this.pos.x, this.pos.z);
     const slope = Math.hypot(gx, gz);
     if (slope < MANTLE_SLOPE) { this.mode = 'ground'; return; }
@@ -596,11 +1023,12 @@ export class Player {
 
   // ---------------------------------------------------------------- Visuals
   syncModel(mag: number, groundY: number, dt = 0.016) {
-    const t = performance.now() / 1000;
+    const t = this.animTime;
     const climbing = this.mode === 'climb';
     const gliding = this.mode === 'glide';
     const swimming = this.mode === 'swim';
-    const moving = mag > 0.05 && this.mode === 'ground';
+    const surfing = this.surfKind !== 'none' && this.mode === 'ground';
+    const moving = mag > 0.05 && this.mode === 'ground' && !surfing;
 
     // Springs
     this.squashV += (-180 * this.squash - 13 * this.squashV) * dt;
@@ -610,6 +1038,26 @@ export class Player {
     this.gliderS = Math.max(0, this.gliderS + this.gliderV * dt);
     this.glider.visible = this.gliderS > 0.02;
     this.glider.scale.setScalar(Math.max(0.001, this.gliderS));
+
+    // Aeroelastic wing flex, high-frequency flutter & rigging tension color (wordless cue)
+    if (gliding) {
+      const load = this.aeroLoad;
+      const nearStall = load > AERO_SWEET_MIN;
+      const flutterAmp = load > 0.45 ? (load - 0.45) * (nearStall ? 0.16 : 0.06) : 0;
+      this.glider.rotation.z = Math.sin(t * 54) * flutterAmp;
+      this.glider.rotation.x = this.diving ? 0.34 : -Math.min(0.24, Math.max(0, this.vel.y) * 0.025);
+      if (load > AERO_SWEET_MIN) {
+        const kStr = smoothstep(AERO_SWEET_MIN, AERO_STALL_THRESHOLD, load);
+        this.colStrTmp.copy(this.colStrWarn).lerp(this.colStrCrit, kStr);
+        this.gliderStringsMat.color.copy(this.colStrTmp);
+      } else {
+        this.colStrTmp.copy(this.colStrBase).lerp(this.colStrWarn, smoothstep(0.25, AERO_SWEET_MIN, load));
+        this.gliderStringsMat.color.copy(this.colStrTmp);
+      }
+    } else {
+      this.glider.rotation.set(0, 0, 0);
+      this.gliderStringsMat.color.copy(this.colStrBase);
+    }
 
     // Bank into turns while gliding
     const turn = wrapAngle(this.facing - this.lastFacing) / Math.max(dt, 1e-3);
@@ -628,11 +1076,27 @@ export class Player {
     this.body.scale.set(1 + sq * 0.35, 1 - sq * 0.5, 1 + sq * 0.35);
 
     let lean = 0, bodyY = 0;
+    let bodyYaw = 0, bodyRoll = 0;
     let aL = 0, aR = 0, aLz = 0, aRz = 0, fL = 0, fR = 0;
-    if (moving) {
+    if (this.stallT > 0) {
+      // Dramatic stall tumble flailing until recovery
+      lean = 0.65 + Math.sin(t * 22) * 0.4;
+      bodyRoll = Math.cos(t * 18) * 0.45;
+      aL = -2.0 + Math.sin(t * 30) * 1.1;
+      aR = -2.0 - Math.sin(t * 30) * 1.1;
+      aLz = 0.65; aRz = -0.65;
+    } else if (surfing) {
+      bodyYaw = 0.46;
+      bodyY = -0.1;
+      lean = 0.28;
+      aL = -0.35; aR = 0.35;
+      aLz = 0.92; aRz = -0.92;
+      fL = 0.14; fR = -0.14;
+    } else if (moving) {
       const s = Math.sin(this.bob);
       bodyY = Math.abs(s) * (this.sprinting ? 0.16 : 0.12);
       lean = (this.sprinting ? 0.28 : 0.12) * mag;
+      if (this.areteActive) bodyRoll = Math.sin(this.areteSway) * 0.24;
       const sw = (this.sprinting ? 1.25 : 0.85) * mag;
       aL = s * sw; aR = -s * sw;
       fL = -s * 0.22 * mag; fR = s * 0.22 * mag;
@@ -666,6 +1130,8 @@ export class Player {
     const k = Math.min(1, dt * 14);
     this.body.position.y += (bodyY - this.body.position.y) * k;
     this.body.rotation.x += (lean - this.body.rotation.x) * k;
+    this.body.rotation.y += (bodyYaw - this.body.rotation.y) * Math.min(1, dt * 10);
+    this.body.rotation.z += (bodyRoll - this.body.rotation.z) * Math.min(1, dt * 10);
     this.armL.rotation.x += (aL - this.armL.rotation.x) * k;
     this.armR.rotation.x += (aR - this.armR.rotation.x) * k;
     this.armL.rotation.z += (aLz - this.armL.rotation.z) * k;
