@@ -59,10 +59,29 @@ for (const file of files) {
   }
 }
 
+// 4. Reject bare dynamic import('three') inside Playwright browser specs (passes tsc, fails in browser runtime)
+const TESTS_DIR = path.resolve(process.cwd(), 'tests');
+const testFiles = fs.existsSync(TESTS_DIR)
+  ? fs
+      .readdirSync(TESTS_DIR)
+      .filter((f) => f.endsWith('.spec.ts'))
+      .map((f) => path.join(TESTS_DIR, f))
+  : [];
+
+for (const file of testFiles) {
+  const src = fs.readFileSync(file, 'utf8');
+  const lines = src.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    if (/\bimport\s*\(\s*['"]three['"]\s*\)/.test(lines[i])) {
+      fail(file, `line ${i + 1}: dynamic import('three') fails inside browser page.evaluate() (use plain objects or window.__game helpers)`);
+    }
+  }
+}
+
 if (failures.length > 0) {
   console.error('Static checks failed:');
   for (const f of failures) console.error(`  - ${f}`);
   process.exit(1);
 }
 
-console.log(`Static checks passed (${files.length} source files verified).`);
+console.log(`Static checks passed (${files.length} source files, ${testFiles.length} test files verified).`);

@@ -19,6 +19,10 @@ Judgement calls reviewed on changes to `triangle-lands`. Mechanical checks (Type
 - Preserve progressive sightline reveal for distant landmarks (shrines, wonders): let triangular terrain slopes and regional fog hide and reveal them rather than hard proximity pop-in cutoffs, while local collectibles and challenges (spirit orbs, wind trial rings) may emerge smoothly with proximity to keep distant horizons clean. Ensure opening transitions (`introSwoop`) never prematurely trigger gameplay discoveries or reveals.
 - Keep player camera control sovereign during free `play`: reserve automated FOV zoom, gaze redirection, and vignette/letterbox framing for bounded, one-time discovery beats or explicit modes (`cinematic`, `vista`, Temporal Moment dwell) that yield to manual input, rather than continuous proximity overrides.
 
+## Physics & World Queries
+
+- Keep `WorldQuery` spatial fields (`ground`, `updraft`, `tailwind`, `surface`) pure functions of `(x, y, z)` rather than frame-local player caches, and bound near-field landmark trigger volumes tightly in both altitude and movement mode so adjacent traversal mechanics (e.g. water hydro-skipping vs. aerial portal gliding) do not collide.
+
 ## Throwaway Prototypes
 
 - Isolate experimental variants in `*.prototype.ts` files, archive explored variants on a throwaway branch before folding the winner into `main`, and rewrite the winning variant to match production conventions instead of leaving switcher scaffolding on `main`.

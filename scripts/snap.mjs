@@ -96,10 +96,41 @@ try {
   }
 
   for (const shot of opts.shots) {
-    await page.evaluate((s) => {
+    const mapDataUrl = await page.evaluate((s) => {
       const g = window.__game;
       if (!g) throw new Error('window.__game not found (requires Vite dev server)');
       const tod = s.tod ?? 0.39;
+
+      if (s.activateTowers === 'all') {
+        for (const t of g.towers) if (!t.activated) g.activate(t);
+      } else if (Array.isArray(s.activateTowers)) {
+        for (const idx of s.activateTowers) {
+          const t = g.towers[idx];
+          if (t && !t.activated) g.activate(t);
+        }
+      }
+      if (s.discoverWonders === 'all') {
+        for (const w of g.wonders) w.discovered = true;
+      } else if (Array.isArray(s.discoverWonders)) {
+        for (const id of s.discoverWonders) {
+          const w = g.wonders.find((x) => x.def.id === id);
+          if (w) w.discovered = true;
+        }
+      }
+      if (Array.isArray(s.pins)) {
+        g.gameMap.clearPins();
+        for (const [px, pz] of s.pins) g.gameMap.togglePinAtWorld(px, pz);
+      }
+
+      if (s.mapCanvas) {
+        g.openMap(false);
+        g.stepSystems(s.steps ?? 6, s.dt ?? 1 / 60);
+        const cv = document.getElementById('map-canvas');
+        const url = cv && 'toDataURL' in cv ? cv.toDataURL('image/png') : null;
+        g.closeMap();
+        return url;
+      }
+
       if (typeof s.camFromTower === 'number') {
         const src = g.towers[s.camFromTower];
         const dst = g.towers[s.lookTower ?? 0];
@@ -133,10 +164,15 @@ try {
       if (Array.isArray(s.camPos) && Array.isArray(s.camLook)) {
         g.setCamOverride(s.camPos, s.camLook);
       }
+      return null;
     }, shot);
-    await page.waitForTimeout(320);
     const outPath = path.join(opts.out, `${shot.name}.png`);
-    await page.screenshot({ path: outPath });
+    if (typeof mapDataUrl === 'string') {
+      fs.writeFileSync(outPath, Buffer.from(mapDataUrl.replace(/^data:image\/png;base64,/, ''), 'base64'));
+    } else {
+      await page.waitForTimeout(320);
+      await page.screenshot({ path: outPath, animations: 'disabled' });
+    }
     console.log(`Captured ${outPath}`);
   }
 } finally {

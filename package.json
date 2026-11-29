@@ -11,7 +11,8 @@
     "preview": "vite preview --host",
     "snap": "node scripts/snap.mjs",
     "test": "playwright test",
-    "test:fast": "playwright test --project=mobile-safari"
+    "test:fast": "playwright test --project=mobile-safari",
+    "prepare": "git config core.hooksPath .githooks || true"
   },
   "dependencies": {
     "three": "^0.187.0"
