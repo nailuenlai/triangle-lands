@@ -1170,6 +1170,11 @@ interface FlockBird {
   offsetY: number;
   offsetZ: number;
   scale: number;
+  x: number;
+  y: number;
+  z: number;
+  dirX: number;
+  dirZ: number;
 }
 
 export class BirdFlocks {
@@ -1265,11 +1270,17 @@ export class BirdFlocks {
           offsetY: (rand() - 0.5) * 3,
           offsetZ: (rand() - 0.5) * 7,
           scale: 0.95 + rand() * 0.45,
+          x: b.cx,
+          y: f.y,
+          z: b.cz,
+          dirX: 0,
+          dirZ: 1,
         });
         this.mesh.setColorAt(idx++, c);
       }
     }
     if (this.mesh.instanceColor) this.mesh.instanceColor.needsUpdate = true;
+    this.update(0);
   }
 
   update(t: number) {
@@ -1282,6 +1293,12 @@ export class BirdFlocks {
       // Tangent heading along orbit
       const vx = -Math.sin(ang) * b.speed;
       const vz = Math.cos(ang) * b.speed;
+      const vLen = Math.hypot(vx, vz) || 1;
+      b.x = x;
+      b.y = y;
+      b.z = z;
+      b.dirX = vx / vLen;
+      b.dirZ = vz / vLen;
       const yaw = Math.atan2(vx, vz);
       this.p.set(x, y, z);
       this.euler.set(0, yaw, b.speed > 0 ? 0.16 : -0.16);
@@ -1291,6 +1308,37 @@ export class BirdFlocks {
       this.mesh.setMatrixAt(i, this.m);
     }
     this.mesh.instanceMatrix.needsUpdate = true;
+  }
+
+  /**
+   * Samples 0..1 jade wingtip slipstream when gliding near or slightly behind a soaring bird.
+   * Writes the bird's unit XZ flight direction into outDir when provided.
+   */
+  sampleSlipstream(px: number, py: number, pz: number, outDir?: THREE.Vector2): number {
+    let best = 0;
+    for (let i = 0; i < this.birds.length; i++) {
+      const b = this.birds[i];
+      const dy = Math.abs(py - b.y);
+      if (dy > 11) continue;
+      const dx = px - b.x;
+      const dz = pz - b.z;
+      const dXZ = Math.hypot(dx, dz);
+      if (dXZ > 18) continue;
+      // Slightly stronger in the trailing wake directly behind the bird
+      const behind = -(dx * b.dirX + dz * b.dirZ) / Math.max(1, dXZ);
+      const wakeBonus = behind > 0 ? 1 + behind * 0.25 : 0.85;
+      const s = Math.min(1, smoothstep(18, 4.5, dXZ) * smoothstep(11, 2.5, dy) * wakeBonus);
+      if (s > best) {
+        best = s;
+        if (outDir) outDir.set(b.dirX, b.dirZ);
+      }
+    }
+    return best;
+  }
+
+  getBirdPos(index: number, out = new THREE.Vector3()): THREE.Vector3 {
+    const b = this.birds[((index % this.birds.length) + this.birds.length) % this.birds.length];
+    return out.set(b.x, b.y, b.z);
   }
 }
 

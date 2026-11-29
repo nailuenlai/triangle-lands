@@ -894,4 +894,58 @@ export class NatureAudio {
     });
     [1174.66, 1479.98, 1760].forEach((f, i) => this.bell(f, 0.7 + i * 0.14, 0.024, 2.6));
   }
+
+  /** Crisp cartographic compass-pin click when placing or lifting an Origami Pin on the map. */
+  playPinDrop(placed: boolean) {
+    this.bell(placed ? 880 : 659.25, 0, 0.026, 0.42);
+    this.bell(placed ? 1318.5 : 493.88, 0.045, 0.018, 0.55);
+    this.noiseBurst('bandpass', placed ? 1600 : 1100, placed ? 2600 : 700, 2.2, 0.022, 0.07, 0.004);
+  }
+
+  /** Musical interaction note for the 6 living Wonders (rib organ, ice chimes, sakura wisp, spirit lanterns). */
+  playWonderNote(step: number, biomeIndex = 0, climax = false) {
+    const scale = BIOMES[biomeIndex]?.scale ?? PENTA;
+    const idx = ((step % scale.length) + scale.length) % scale.length;
+    const freq = scale[idx] * (step >= scale.length ? 2 : 1);
+    this.bell(freq, 0, climax ? 0.046 : 0.034, climax ? 2.1 : 1.15);
+    if (climax) {
+      const ctx = this.ready();
+      if (ctx) {
+        const now = ctx.currentTime;
+        this.softTone(ctx, now, freq * 0.5, 2.8, 0.032);
+        this.softTone(ctx, now + 0.08, freq * 0.75, 2.6, 0.024);
+      }
+      this.bell(freq * 1.5, 0.07, 0.032, 1.85);
+    }
+  }
+
+  /** Soft breezy gust when Ancient Bones pushes back a rusher or a Wonder releases a thermal burst. */
+  playWonderGust(bright = false) {
+    this.noiseBurst(
+      'bandpass',
+      bright ? 420 : 260,
+      bright ? 1950 : 980,
+      1.1,
+      bright ? 0.075 : 0.06,
+      bright ? 0.55 : 0.38,
+      0.03,
+    );
+    if (bright) this.bell(739.99, 0.04, 0.028, 1.3);
+  }
+
+  /** Airy jade harmonic when catching a BirdFlocks crane slipstream or Echo-Butterfly wake. */
+  playSlipstreamChime(step = 0) {
+    const f = PENTA[((step % PENTA.length) + PENTA.length) % PENTA.length] * 1.5;
+    this.bell(f, 0, 0.022, 0.95);
+    this.noiseBurst('bandpass', 720, 1850, 1.6, 0.024, 0.22, 0.02);
+  }
+
+  /** Amber crystalline chord for Echo-Forge self-forged gates (crystallizing vs. reverse threading). */
+  playForgeGate(index: number, reverse: boolean) {
+    const scale = [392.0, 440.0, 523.25, 587.33, 659.25, 783.99];
+    const freq = scale[Math.min(scale.length - 1, Math.max(0, index))] * (reverse ? 1.5 : 1.0);
+    this.bell(freq, 0, reverse ? 0.042 : 0.026, reverse ? 1.45 : 0.9);
+    if (reverse) this.bell(freq * 1.25, 0.045, 0.024, 1.3);
+    this.noiseBurst('bandpass', reverse ? 550 : 380, reverse ? 2200 : 1200, 1.3, 0.038, 0.22, 0.012);
+  }
 }

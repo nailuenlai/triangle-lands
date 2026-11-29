@@ -143,6 +143,12 @@ export class Player {
   ringBoostT = 0;
   /** 0..1.5 active ley-line chord tailwind strength while gliding along resonated shrine chords. */
   chordTailwind = 0;
+  /** Remaining duration (s) of Ancient Sakura Petal Grace blessing (halved glide sink rate). */
+  petalGraceT = 0;
+  /** Remaining duration (s) of Ice Spire Glaze blessing (boosted downhill surf & run speed). */
+  iceGlazeT = 0;
+  /** 0..1 active Crane or Echo-Butterfly wingtip slipstream drafting strength. */
+  slipstream = 0;
 
   private readonly tmpTailwind = new THREE.Vector2();
 
@@ -333,6 +339,9 @@ export class Player {
     this.skimFactor = 0;
     this.ringBoostT = 0;
     this.chordTailwind = 0;
+    this.petalGraceT = 0;
+    this.iceGlazeT = 0;
+    this.slipstream = 0;
     this.surfKind = 'none';
     this.prevSurfSlope = 0;
     this.areteActive = false;
@@ -343,6 +352,22 @@ export class Player {
     this.gliderStringsMat.color.copy(this.colStrBase);
     this.glider.rotation.set(0, 0, 0);
     this.body.rotation.set(0, 0, 0);
+  }
+
+  /** Apply an external wind gust or Wonder/Echo-Forge launch impulse cleanly. */
+  applyImpulse(vx: number, vy: number, vz: number, launchToAir = false) {
+    this.vel.x += vx;
+    this.vel.z += vz;
+    if (vy > 0) {
+      this.vel.y = Math.max(this.vel.y + vy * 0.5, vy);
+      if (launchToAir && this.mode === 'ground') {
+        this.mode = 'air';
+        this.airTime = 0;
+        this.usedAirJump = true;
+      }
+    }
+    this.stamina = Math.min(this.staminaMax, this.stamina + (vy > 6 ? 26 : 0));
+    if (vy > 6) this.exhausted = false;
   }
 
   /** Surge forward & refill stamina when threading a wind trial ring while diving. */
@@ -421,6 +446,8 @@ export class Player {
     if (this.stallT > 0) this.stallT = Math.max(0, this.stallT - dt);
     if (this.zoomBoostT > 0) this.zoomBoostT = Math.max(0, this.zoomBoostT - dt);
     if (this.ringBoostT > 0) this.ringBoostT = Math.max(0, this.ringBoostT - dt);
+    if (this.petalGraceT > 0) this.petalGraceT = Math.max(0, this.petalGraceT - dt);
+    if (this.iceGlazeT > 0) this.iceGlazeT = Math.max(0, this.iceGlazeT - dt);
     if (this.skipCooldown > 0) this.skipCooldown = Math.max(0, this.skipCooldown - dt);
     if (this.vaultWindow > 0) this.vaultWindow = Math.max(0, this.vaultWindow - dt);
 
@@ -525,6 +552,7 @@ export class Player {
       this.sprinting = true;
     }
     if (onArete && !this.exhausted) speed *= 1 + ARETE_SPEED_BOOST;
+    if (this.iceGlazeT > 0 && !this.exhausted) speed *= 1.22;
 
     const k = Math.min(1, dt * (mag > 0.05 ? 12 : 16));
     // Preserve high landing carry momentum gracefully during the short vault window
@@ -800,7 +828,10 @@ export class Player {
         }
         this.chordTailwind = chordBoost;
 
-        const skimSp = GLIDE_SPEED + (SKIM_TARGET_SPEED - GLIDE_SPEED) * this.skimFactor + chordBoost * 5.8;
+        const skimSp = GLIDE_SPEED
+          + (SKIM_TARGET_SPEED - GLIDE_SPEED) * this.skimFactor
+          + chordBoost * 5.8
+          + this.slipstream * 4.8;
         const desiredSp = curSp < skimSp
           ? curSp + (skimSp - curSp) * Math.min(1, dt * 3.2)
           : curSp - (curSp - skimSp) * Math.min(1, dt * GLIDE_DRAG);
@@ -810,9 +841,10 @@ export class Player {
         this.vel.z = Math.cos(steerYaw) * desiredSp;
 
         const up = world.updraft(this.pos.x, this.pos.y, this.pos.z);
-        let targetVy = -GLIDE_SINK;
+        let targetVy = this.petalGraceT > 0 ? -GLIDE_SINK * 0.48 : -GLIDE_SINK;
         if (this.skimFactor > 0.1) targetVy = -0.35 + this.skimFactor * 0.65;
         if (chordBoost > 0.2) targetVy = Math.max(targetVy, -1.25);
+        if (this.slipstream > 0.08) targetVy = Math.max(targetVy, 0.8 + this.slipstream * 3.2);
         if (this.ringBoostT > 0) targetVy = Math.max(targetVy, 2.2);
         if (up > 0.01) targetVy = Math.max(targetVy, UPDRAFT_RISE * up);
 
@@ -822,13 +854,16 @@ export class Player {
           this.vel.y += (targetVy - this.vel.y) * Math.min(1, dt * (up > 0.01 ? 2.5 : 3.4));
         }
 
-        // Ground-effect skimming is stamina-free and actively regenerates stamina; chords halve glide cost
+        // Ground-effect skimming is stamina-free and actively regenerates stamina; chords, slipstream & Petal Grace ease glide cost
         if (this.skimFactor > 0.2) {
           if (!this.exhausted) {
             this.stamina = Math.min(this.staminaMax, this.stamina + SKIM_STAMINA_REGEN * this.skimFactor * dt);
           }
-        } else if (!this.spend(COST_GLIDE * (1 - Math.min(0.6, chordBoost * 0.45)) * dt)) {
-          this.toAir(this.vel.y);
+        } else {
+          const relief = Math.min(0.72, chordBoost * 0.45 + this.slipstream * 0.5 + (this.petalGraceT > 0 ? 0.35 : 0));
+          if (!this.spend(COST_GLIDE * (1 - relief) * dt)) {
+            this.toAir(this.vel.y);
+          }
         }
 
         if (this.mode === 'glide' && c.jump) {

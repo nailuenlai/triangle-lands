@@ -26,13 +26,14 @@ import {
   type WorldQuery,
 } from './player';
 import { Input } from './input';
-import { GameMap } from './map';
+import { GameMap, type MapPin } from './map';
 import { NatureAudio } from './audio';
 import { Particles, AmbientMotes } from './fx';
 import { createWilds, RingCourse, type Updraft, type CourseEvent, type OrbsPlayerContext } from './collectibles';
 import { updateCelTime, updateDayNight, updateBiomeAtmosphere, celUniforms, DAY_PRESETS } from './cel';
 import { BIOMES, BIOME_COUNT, sampleBiomeWeights, sampleDominantBiome } from './biomes';
-import { WONDER_DEFS, MOMENT_DEFS, Wonder, computeSpireShadowTip } from './landmarks';
+import { WONDER_DEFS, MOMENT_DEFS, Wonder, computeSpireShadowTip, type WonderPlayerContext } from './landmarks';
+import { EchoButterfly, EchoForge } from './echo-flight';
 import { UltraQualityPipeline, type QualityMode } from './ultra-quality';
 import type { DevGame, GameState, PoiFocusKind } from './dev-harness';
 
@@ -133,6 +134,7 @@ interface SaveData {
   visitedBiomes?: number[];
   wonders?: string[];
   moments?: string[];
+  pins?: MapPin[];
 }
 const loadSave = (): SaveData | null => {
   try { return JSON.parse(localStorage.getItem(SAVE_KEY) || 'null'); } catch { return null; }
@@ -316,6 +318,11 @@ scene.add(orbs.group);
 updrafts.forEach((u) => scene.add(u.group));
 courses.forEach((c) => scene.add(c.group));
 
+const echoButterfly = new EchoButterfly(terrain);
+const echoForge = new EchoForge(terrain);
+scene.add(echoButterfly.group, echoForge.group);
+const wonderRewards = new Set<string>();
+
 const sparkles = new Particles(900, true);
 const dust = new Particles(400, false);
 const ambientMotes = new AmbientMotes(320);
@@ -367,6 +374,7 @@ const world: WorldQuery = {
   updraft(x, y, z) {
     let s = 0;
     for (const u of updrafts) s = Math.max(s, u.strength(x, y, z));
+    for (const w of wonders) s = Math.max(s, w.sampleThermal(x, y, z));
     return s;
   },
   surface(x, z, fx, fz, out) {
@@ -501,6 +509,18 @@ mapOverlay.addEventListener('pointerdown', (e) => {
     }
   });
 
+  let singleTapTimer = 0;
+
+  const dropPinAt = (clientX: number, clientY: number) => {
+    if (state !== 'map') return;
+    audio.unlock();
+    const res = gameMap.togglePinAtClient(mapCanvas, clientX, clientY);
+    audio.playPinDrop(res.placed);
+    gameMap.draw(mapCanvas, towers, elapsed, visitedBiomes, wonders, playerMapPose());
+    updateCompass();
+    save();
+  };
+
   const endMapPointer = (e: PointerEvent) => {
     if (!pointers.has(e.pointerId)) return;
     const wasSingle = pointers.size === 1;
@@ -514,6 +534,7 @@ mapOverlay.addEventListener('pointerdown', (e) => {
       const now = performance.now();
       if (wasSingle && !tapStart.moved && now - tapStart.t < 280 && state === 'map') {
         if (now - lastTap.t < 360 && Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y) < 36) {
+          if (singleTapTimer) { window.clearTimeout(singleTapTimer); singleTapTimer = 0; }
           if (gameMap.isZoomed()) {
             gameMap.resetView(false);
           } else {
@@ -523,12 +544,25 @@ mapOverlay.addEventListener('pointerdown', (e) => {
           lastTap.t = 0;
         } else {
           lastTap = { x: e.clientX, y: e.clientY, t: now };
+          const cx = e.clientX;
+          const cy = e.clientY;
+          if (singleTapTimer) window.clearTimeout(singleTapTimer);
+          singleTapTimer = window.setTimeout(() => {
+            singleTapTimer = 0;
+            dropPinAt(cx, cy);
+          }, 270);
         }
       }
     }
   };
   mapCanvas.addEventListener('pointerup', endMapPointer);
   mapCanvas.addEventListener('pointercancel', endMapPointer);
+  mapCanvas.addEventListener('contextmenu', (e) => {
+    if (state !== 'map') return;
+    e.preventDefault();
+    if (singleTapTimer) { window.clearTimeout(singleTapTimer); singleTapTimer = 0; }
+    dropPinAt(e.clientX, e.clientY);
+  });
 
   mapCanvas.addEventListener('wheel', (e) => {
     if (state !== 'map') return;
@@ -857,6 +891,7 @@ function applySave() {
     });
     (s.moments ?? []).forEach((id) => capturedMoments.add(id));
     gameMap.loadTrail(s.explored);
+    gameMap.setPins(s.pins ?? []);
     syncResonanceNexuses(false);
   }
   resetPlayer();
@@ -887,6 +922,7 @@ function save() {
     visitedBiomes: [...visitedBiomes],
     wonders: wonders.filter((w) => w.discovered).map((w) => w.def.id),
     moments: [...capturedMoments],
+    pins: [...gameMap.getPins()],
   };
   localStorage.setItem(SAVE_KEY, JSON.stringify(data));
 }
@@ -941,6 +977,25 @@ courses.forEach((c) => {
     },
   });
 });
+// Player-placed Origami Map Pins project as vermilion chevron ticks on the wordless compass
+for (let i = 0; i < GameMap.MAX_PINS; i++) {
+  const el = document.createElement('span');
+  el.className = 'c-pin';
+  compassStrip.appendChild(el);
+  compassItems.push({
+    el,
+    bearing: () => {
+      const p = gameMap.getPins()[i];
+      return p ? Math.atan2(p.x - player.pos.x, -(p.z - player.pos.z)) : 0;
+    },
+    alpha: () => {
+      const p = gameMap.getPins()[i];
+      if (!p) return 0;
+      const d = Math.hypot(p.x - player.pos.x, p.z - player.pos.z);
+      return d < 6 ? 0.25 : 0.96;
+    },
+  });
+}
 const wrap = (a: number) => Math.atan2(Math.sin(a), Math.cos(a));
 function updateCompass() {
   const heading = -camYaw;
@@ -2105,6 +2160,101 @@ function getOrbsContext(): OrbsPlayerContext {
   return orbsCtx;
 }
 
+const wonderCtx: WonderPlayerContext = {
+  x: 0, y: 0, z: 0, vx: 0, vz: 0, speedXZ: 0, mode: 'ground', sprint: false, lookDirX: 0, lookDirZ: -1,
+};
+const phase3BurstV = new THREE.Vector3();
+const slipDirV = new THREE.Vector2();
+let slipChimeCd = 0;
+let slipChimeStep = 0;
+
+function stepPhase3Systems(dt: number, t: number, interactive: boolean) {
+  if (slipChimeCd > 0) slipChimeCd = Math.max(0, slipChimeCd - dt);
+
+  // 1. Echo-Butterfly cross-session glide ghost & BirdFlocks Crane slipstreams
+  const bf = echoButterfly.update(dt, t, player.pos, interactive && player.gliding);
+  let slip = bf.slipstream;
+  if (interactive && player.gliding) {
+    const birdSlip = birdFlocks.sampleSlipstream(player.pos.x, player.pos.y, player.pos.z, slipDirV);
+    slip = Math.max(slip, birdSlip);
+  }
+  player.slipstream = interactive && player.gliding ? slip : 0;
+  if (interactive && player.gliding && slip > 0.25 && slipChimeCd <= 0) {
+    slipChimeCd = 0.85;
+    audio.playSlipstreamChime(slipChimeStep++);
+    sparkles.burst(phase3BurstV.set(player.pos.x, player.pos.y + 1.2, player.pos.z), 12, bf.slipstream > 0.25 ? '#ffe288' : '#7fffe6', 5.2, 0.42, 0.75, 0);
+  }
+
+  // 2. Echo-Forge self-forged reverse wind-gate course
+  const isAirborne = player.mode === 'air' || player.mode === 'glide';
+  const forgeEv = echoForge.update(
+    dt,
+    t,
+    interactive ? player.pos : FAR_POS,
+    player.vel,
+    interactive && isAirborne,
+    interactive && player.gliding,
+  );
+  if (forgeEv && interactive) {
+    if (forgeEv.burstPos) {
+      phase3BurstV.set(forgeEv.burstPos[0], forgeEv.burstPos[1], forgeEv.burstPos[2]);
+      sparkles.burst(phase3BurstV, forgeEv.completed ? 65 : 24, forgeEv.reverse ? '#72fff0' : '#ffbe55', forgeEv.completed ? 11 : 6.5, 0.55, 1.1, 0.2);
+    }
+    if (forgeEv.completed) {
+      audio.playCourseDone();
+      player.stamina = player.staminaMax;
+      player.exhausted = false;
+    } else if (forgeEv.failed) {
+      audio.playCourseFail();
+    } else if (forgeEv.gateIndex !== undefined) {
+      audio.playForgeGate(forgeEv.gateIndex, !!forgeEv.reverse);
+    }
+    if (forgeEv.turnaroundImpulse) {
+      const [ix, iy, iz] = forgeEv.turnaroundImpulse;
+      player.applyImpulse(ix, iy, iz, true);
+      audio.playWonderGust(true);
+    }
+    if (forgeEv.boostImpulse) {
+      const [ix, iy, iz] = forgeEv.boostImpulse;
+      player.applyImpulse(ix, iy, iz, false);
+    }
+  }
+
+  // 3. Six Living Temperamental Wonders near-field ecology
+  if (!interactive || introSwoop) return;
+  camera.getWorldDirection(camFwdV);
+  const fLen = Math.hypot(camFwdV.x, camFwdV.z) || 1;
+  wonderCtx.x = player.pos.x;
+  wonderCtx.y = player.pos.y;
+  wonderCtx.z = player.pos.z;
+  wonderCtx.vx = player.vel.x;
+  wonderCtx.vz = player.vel.z;
+  wonderCtx.speedXZ = player.speedXZ;
+  wonderCtx.mode = player.mode;
+  wonderCtx.sprint = player.sprinting;
+  wonderCtx.lookDirX = camFwdV.x / fLen;
+  wonderCtx.lookDirZ = camFwdV.z / fLen;
+
+  for (const w of wonders) {
+    const ev = w.updateInteraction(dt, t, wonderCtx);
+    if (!ev) continue;
+    if (ev.startled) audio.playShyStartle();
+    if (ev.gust) audio.playWonderGust(ev.gust === 'bright');
+    if (ev.noteStep !== undefined) audio.playWonderNote(ev.noteStep, ev.biomeIndex, !!ev.completed);
+    if (ev.impulse) {
+      const [ix, iy, iz] = ev.impulse;
+      player.applyImpulse(ix, iy, iz, iy > 4);
+    }
+    if (ev.blessing === 'petalGrace') player.petalGraceT = 18;
+    else if (ev.blessing === 'iceGlaze') player.iceGlazeT = 18;
+    if (ev.completed) wonderRewards.add(ev.wonderId);
+    if (ev.burstPos) {
+      phase3BurstV.set(ev.burstPos[0], ev.burstPos[1], ev.burstPos[2]);
+      sparkles.burst(phase3BurstV, ev.completed ? 44 : 18, ev.burstColor ?? '#ffe27a', ev.completed ? 9.5 : 5.5, 0.5, 1.05, 0.35);
+    }
+  }
+}
+
 function frame() {
   const now = performance.now();
   const dt = Math.min((now - lastT) / 1000, 0.05);
@@ -2160,6 +2310,7 @@ function frame() {
       const courseProbe = introSwoop ? FAR_POS : chest;
       for (const c of courses) onCourse(c, c.update(elapsed, dt, courseProbe, sparkles));
       tickReplayableCourses();
+      stepPhase3Systems(dt, elapsed, true);
       orbComboT -= dt;
       updatePlayerFx(dt);
 
@@ -2170,6 +2321,7 @@ function frame() {
       chest.set(player.pos.x, player.pos.y + 1.0, player.pos.z);
       orbs.update(elapsed, dt, chest, false);
       for (const c of courses) c.update(elapsed, dt, FAR_POS);
+      stepPhase3Systems(dt, elapsed, false);
       actionCueEl.classList.remove('show');
       if (state === 'vista') {
         checkDiscovery(dt);
@@ -2447,7 +2599,8 @@ frame();
 
 if (import.meta.env.DEV) {
   const devGame: DevGame = {
-    player, towers, wonders, terrain, gameMap, activate, startVista, openMap, closeMap, audio, orbs, updrafts, courses, world,
+    player, towers, wonders, terrain, gameMap, activate, startVista, openMap, closeMap, audio, orbs, updrafts, courses,
+    birdFlocks, echoButterfly, echoForge, wonderRewards, world,
     camera, BIOMES, visitedBiomes, capturedMoments,
     getPoiFocus: () => ({ focus: poiFocus, kind: poiKind }),
     getFov: () => camera.fov,
@@ -2499,12 +2652,15 @@ if (import.meta.env.DEV) {
     sim: (n: number, mx: number, my: number, jumpAt = -1, sprint = false) => {
       const log: string[] = [];
       for (let i = 0; i < n; i++) {
+        elapsed += 1 / 60;
         player.update(1 / 60, { move: { x: mx, y: my }, jump: i === jumpAt, sprint }, camYaw, world);
         gameMap.explore(player.pos.x, player.pos.z);
         chest.set(player.pos.x, player.pos.y + 1.0, player.pos.z);
         for (const c of courses) { const ev = c.update(elapsed, 1 / 60, chest, sparkles); if (ev) log.push(`${c.name}:${ev.type}${ev.index}`); }
         const got = orbs.update(elapsed, 1 / 60, chest, true, getOrbsContext());
         if (got.length) log.push(`orb${got.join(',')}`);
+        birdFlocks.update(elapsed);
+        stepPhase3Systems(1 / 60, elapsed, true);
         checkDiscovery(1 / 60);
       }
       return { mode: player.mode, pos: player.pos.toArray().map((v) => +v.toFixed(2)), st: +player.stamina.toFixed(1), ex: player.exhausted, log };
@@ -2518,6 +2674,8 @@ if (import.meta.env.DEV) {
           orbs.update(elapsed, dt, chest, false, getOrbsContext());
           const courseProbe = introSwoop ? FAR_POS : chest;
           for (const c of courses) onCourse(c, c.update(elapsed, dt, courseProbe, sparkles));
+          birdFlocks.update(elapsed);
+          stepPhase3Systems(dt, elapsed, true);
           updateRegionTracking(dt);
           checkMoments(dt);
           updatePoiFocus(dt);

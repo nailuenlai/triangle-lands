@@ -168,6 +168,42 @@ export interface Collider {
   r: number;
 }
 
+export interface WonderPlayerContext {
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vz: number;
+  speedXZ: number;
+  mode: 'ground' | 'air' | 'glide' | 'climb' | 'swim';
+  sprint: boolean;
+  lookDirX: number;
+  lookDirZ: number;
+}
+
+export interface WonderInteractionEvent {
+  wonderId: string;
+  biomeIndex: number;
+  noteStep?: number;
+  completed?: boolean;
+  impulse?: [number, number, number];
+  blessing?: 'petalGrace' | 'iceGlaze' | 'sporeThermal' | 'bonesThermal' | 'archSurge' | 'gateLaunch';
+  gust?: 'soft' | 'bright';
+  startled?: boolean;
+  thermalLift?: number;
+  burstPos?: [number, number, number];
+  burstColor?: string;
+}
+
+export interface WonderInteractionSnapshot {
+  id: string;
+  progress: number;
+  target: number;
+  awakened: boolean;
+  startled: boolean;
+  activeNodePos: [number, number, number] | null;
+}
+
 export class Wonder {
   readonly group = new THREE.Group();
   readonly baseY: number;
@@ -177,6 +213,20 @@ export class Wonder {
 
   private animatedMats: { mat: THREE.MeshBasicMaterial; base: THREE.Color; dayMul: number; nightMul: number }[] = [];
   private floaters: { obj: THREE.Object3D; baseY: number; phase: number; amp: number }[] = [];
+
+  // Phase 3: Living temperamental near-field ecology state
+  private wispMesh: THREE.Mesh | null = null;
+  private wispTargets: THREE.Vector3[] = [];
+  private wispStep = 0;
+  private ribGems: { mesh: THREE.Mesh; mat: THREE.MeshBasicMaterial; localX: number; localZ: number; lit: boolean }[] = [];
+  private iceNodes: { mesh: THREE.Mesh; mat: THREE.MeshBasicMaterial; localX: number; localZ: number; localY: number }[] = [];
+  private iceStep = 0;
+  private calmTrust = 0;
+  private startledT = 0;
+  private awakenedT = 0;
+  private cooldownT = 0;
+  private gustCooldownT = 0;
+  private gateShyLift = 0;
 
   constructor(public readonly def: WonderDef, terrain: Terrain) {
     this.baseY = def.id === 'gate' || def.id === 'arch' ? WATER_LEVEL : terrain.height(def.x, def.z);
@@ -267,6 +317,23 @@ export class Wonder {
       st.rotation.y = a;
       this.group.add(st);
     }
+
+    // Playful petal-whirl wisp that plays a 3-tag game around the Ancient Sakura
+    this.wispTargets = [
+      new THREE.Vector3(6.2, 2.2, 3.8),
+      new THREE.Vector3(-6.4, 2.8, -4.6),
+      new THREE.Vector3(1.2, 5.4, -7.2),
+    ];
+    const wispMat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color('#ff9cc4').multiplyScalar(1.45),
+      transparent: true,
+      opacity: 0.9,
+      fog: false,
+    });
+    const wisp = new THREE.Mesh(new THREE.OctahedronGeometry(0.52, 0), wispMat);
+    wisp.position.copy(this.wispTargets[0]);
+    this.group.add(wisp);
+    this.wispMesh = wisp;
     this.addCollider(0, 0, 2.5);
   }
 
@@ -326,6 +393,7 @@ export class Wonder {
 
     // Colossal ancient leviathan spine & 7 pairs of sweeping curved ribs emerging from red sands
     const count = 7;
+    const ribGemGeo = new THREE.OctahedronGeometry(0.42, 0);
     for (let i = 0; i < count; i++) {
       const t = i / (count - 1); // 0..1
       const z = (t - 0.5) * 24;
@@ -339,6 +407,18 @@ export class Wonder {
       vert.castShadow = true;
       vert.receiveShadow = true;
       this.group.add(vert);
+
+      // Subtle wind-organ crystal suspended above each vertebra (blooms gold when threaded)
+      const gemMat = new THREE.MeshBasicMaterial({
+        color: new THREE.Color('#c88b48').multiplyScalar(0.55),
+        transparent: true,
+        opacity: 0.78,
+        fog: false,
+      });
+      const gem = new THREE.Mesh(ribGemGeo, gemMat);
+      gem.position.set(curveX, 2.5 + archSize * 1.4, z);
+      this.group.add(gem);
+      this.ribGems.push({ mesh: gem, mat: gemMat, localX: curveX, localZ: z, lit: false });
 
       // Left & right sweeping curved ribs (tapered segments curving gracefully inward at crown)
       for (const side of [-1, 1]) {
@@ -550,19 +630,410 @@ export class Wonder {
     crown.scale.set(0.8, 1.8, 0.8);
     this.group.add(crown);
     this.floaters.push({ obj: crown, baseY: 26.2, phase: 0, amp: 0.65 });
+
+    // Three harmonic chime crystals ringing the glacier base (mimicking call-and-response melody)
+    const chimeCoords: [number, number, number][] = [
+      [7.4, 2.2, 2.2],
+      [-6.8, 2.2, -3.2],
+      [1.2, 2.2, 7.6],
+    ];
+    const chimeGeo = new THREE.OctahedronGeometry(0.48, 0);
+    for (const [cx, cy, cz] of chimeCoords) {
+      const mat = new THREE.MeshBasicMaterial({
+        color: new THREE.Color('#8beeff').multiplyScalar(0.65),
+        transparent: true,
+        opacity: 0.82,
+        fog: false,
+      });
+      const node = new THREE.Mesh(chimeGeo, mat);
+      node.position.set(cx, cy, cz);
+      node.scale.set(0.85, 1.45, 0.85);
+      this.group.add(node);
+      this.iceNodes.push({ mesh: node, mat, localX: cx, localZ: cz, localY: cy });
+    }
     this.addCollider(0, 0, 4.2);
   }
 
   update(t: number) {
     const night = celUniforms.uNightFactor.value;
+    const spiritMul = this.def.id === 'spirittree'
+      ? (this.startledT > 0 ? 0.25 : 0.72 + this.calmTrust * 0.68)
+      : 1;
     for (const a of this.animatedMats) {
       const pulse = 0.92 + 0.08 * Math.sin(t * 2.2 + this.def.biomeIndex);
-      const mul = (a.dayMul + (a.nightMul - a.dayMul) * night) * pulse;
+      const mul = (a.dayMul + (a.nightMul - a.dayMul) * night) * pulse * spiritMul;
       a.mat.color.copy(a.base).multiplyScalar(mul);
     }
     for (const f of this.floaters) {
-      f.obj.position.y = f.baseY + Math.sin(t * 1.5 + f.phase) * f.amp;
+      let yOff = 0;
+      let sc = 1;
+      if (this.def.id === 'spirittree') {
+        // Shy lanterns cower high when startled, descend gently & brighten when coaxed calmly
+        if (this.startledT > 0) {
+          yOff = 2.6;
+          sc = 0.35;
+        } else {
+          yOff = -this.calmTrust * 4.5;
+          sc = 0.85 + this.calmTrust * 0.55;
+        }
+      } else if (this.def.id === 'gate') {
+        yOff = this.gateShyLift;
+        sc = this.awakenedT > 0 ? 1.35 : 1.0;
+      }
+      f.obj.position.y = f.baseY + yOff + Math.sin(t * 1.5 + f.phase) * f.amp;
       f.obj.rotation.y = t * 0.55 + f.phase;
+      f.obj.scale.setScalar(sc * (this.def.id === 'gate' ? 1 : 1));
+      if (this.def.id === 'gate') f.obj.scale.set(sc, sc * 1.55, sc);
+      else if (this.def.id === 'ice_spire') f.obj.scale.set(0.8, 1.8, 0.8);
     }
+
+    if (this.wispMesh && this.wispTargets.length > 0) {
+      const target = this.wispTargets[this.wispStep % this.wispTargets.length];
+      this.wispMesh.position.lerp(target, 0.14);
+      this.wispMesh.position.y += Math.sin(t * 3.8) * 0.03;
+      this.wispMesh.rotation.y = t * 2.4;
+      const wScale = this.awakenedT > 0 ? 1.55 + Math.sin(t * 8) * 0.2 : 0.9 + Math.sin(t * 4) * 0.14;
+      this.wispMesh.scale.setScalar(wScale);
+    }
+
+    if (this.ribGems.length > 0) {
+      for (let i = 0; i < this.ribGems.length; i++) {
+        const g = this.ribGems[i];
+        g.mesh.rotation.y = t * (g.lit ? 2.1 : 0.7) + i * 0.6;
+        const glow = g.lit ? 1.55 + Math.sin(t * 5 + i) * 0.2 : 0.45 + Math.sin(t * 1.8 + i) * 0.08;
+        g.mat.color.set(g.lit ? '#ffd872' : '#c88b48').multiplyScalar(glow);
+        g.mesh.scale.setScalar(g.lit ? 1.25 : 0.72);
+      }
+    }
+
+    if (this.iceNodes.length > 0) {
+      for (let i = 0; i < this.iceNodes.length; i++) {
+        const n = this.iceNodes[i];
+        const isCurrent = i === this.iceStep && this.awakenedT <= 0;
+        const isDone = i < this.iceStep || this.awakenedT > 0;
+        n.mesh.position.y = n.localY + Math.sin(t * (isCurrent ? 4.4 : 1.7) + i * 1.3) * (isCurrent ? 0.35 : 0.14);
+        n.mesh.rotation.y = t * (isCurrent ? 2.4 : 0.8) + i;
+        const mul = isDone ? 1.55 : isCurrent ? 1.35 + Math.sin(t * 6.5) * 0.35 : 0.45;
+        n.mat.color.set(isDone ? '#a8fff2' : isCurrent ? '#7cf0ff' : '#7ea8cc').multiplyScalar(mul);
+        const s = isCurrent ? 1.28 : isDone ? 1.15 : 0.78;
+        n.mesh.scale.set(0.85 * s, 1.45 * s, 0.85 * s);
+      }
+    }
+  }
+
+  /**
+   * Steps each Wonder's wordless near-field ecology / temperament when the player approaches (< 34m).
+   * Returns a lightweight event when the player triggers a note, gust, thermal, or blessing.
+   */
+  updateInteraction(dt: number, _t: number, ctx: WonderPlayerContext): WonderInteractionEvent | null {
+    if (this.startledT > 0) this.startledT = Math.max(0, this.startledT - dt);
+    if (this.awakenedT > 0) this.awakenedT = Math.max(0, this.awakenedT - dt);
+    if (this.cooldownT > 0) this.cooldownT = Math.max(0, this.cooldownT - dt);
+    if (this.gustCooldownT > 0) this.gustCooldownT = Math.max(0, this.gustCooldownT - dt);
+
+    const lx = ctx.x - this.def.x;
+    const ly = ctx.y - this.baseY;
+    const lz = ctx.z - this.def.z;
+    const distXZ = Math.hypot(lx, lz);
+    if (distXZ > 36) {
+      // Gently reset shy lift when far away
+      this.gateShyLift += (0 - this.gateShyLift) * Math.min(1, dt * 2.5);
+      return null;
+    }
+
+    const id = this.def.id;
+    const bio = this.def.biomeIndex;
+
+    // 1. Spirit Tree (霧林神木): Shy & curious — sprinting startles lanterns, calm stroll / looking away coaxes spore thermal
+    if (id === 'spirittree') {
+      if (distXZ < 23) {
+        if (ctx.sprint && ctx.speedXZ > 9.5) {
+          const wasCalm = this.startledT <= 0;
+          this.startledT = 2.6;
+          this.calmTrust = Math.max(0, this.calmTrust - dt * 0.9);
+          if (wasCalm) {
+            return {
+              wonderId: id,
+              biomeIndex: bio,
+              startled: true,
+              burstPos: [this.def.x, this.baseY + 12, this.def.z],
+              burstColor: '#42f5d8',
+            };
+          }
+        } else if (this.startledT <= 0) {
+          const len = Math.max(0.01, distXZ);
+          const toTreeDot = (-lx / len) * ctx.lookDirX + (-lz / len) * ctx.lookDirZ;
+          const calmPace = !ctx.sprint && ctx.speedXZ < 6.8;
+          const glancingAway = toTreeDot < 0.25;
+          if (calmPace || glancingAway) {
+            const prev = this.calmTrust;
+            this.calmTrust = Math.min(1, this.calmTrust + dt * (glancingAway ? 0.52 : 0.36));
+            const prevStep = Math.floor(prev * 3);
+            const nextStep = Math.floor(this.calmTrust * 3);
+            if (this.calmTrust >= 0.99 && this.awakenedT <= 0) {
+              this.awakenedT = 16;
+              return {
+                wonderId: id,
+                biomeIndex: bio,
+                noteStep: 4,
+                completed: true,
+                blessing: 'sporeThermal',
+                gust: 'bright',
+                thermalLift: 1.0,
+                burstPos: [this.def.x, this.baseY + 8, this.def.z],
+                burstColor: '#56ffdc',
+              };
+            }
+            if (nextStep > prevStep) {
+              return { wonderId: id, biomeIndex: bio, noteStep: nextStep };
+            }
+          }
+        }
+      }
+      if (this.awakenedT > 0 && distXZ < 15 && ly > -1 && ly < 42) {
+        return { wonderId: id, biomeIndex: bio, thermalLift: 0.95 };
+      }
+      return null;
+    }
+
+    // 2. Ancient Bones (古獸遺骨): Cantankerous wind organ — rushing the skull gusts you back, threading ribs plays D-Dorian organ
+    if (id === 'bones') {
+      // Reckless rush into north skull triggers playful soft red-sand pushback
+      if (ctx.sprint && ctx.speedXZ > 9.5 && lz < -10.5 && lz > -19 && Math.abs(lx) < 6.5 && this.gustCooldownT <= 0) {
+        this.gustCooldownT = 1.8;
+        return {
+          wonderId: id,
+          biomeIndex: bio,
+          gust: 'soft',
+          impulse: [lx * 0.4, 3.2, 13.5],
+          burstPos: [this.def.x + 0.4, this.baseY + 2.5, this.def.z - 13.5],
+          burstColor: '#f08b54',
+        };
+      }
+      let litCount = 0;
+      let newlyLit = -1;
+      for (let i = 0; i < this.ribGems.length; i++) {
+        const g = this.ribGems[i];
+        if (!g.lit && Math.hypot(lx - g.localX, lz - g.localZ) < 4.2 && ly > -1 && ly < 11) {
+          g.lit = true;
+          newlyLit = i;
+        }
+        if (g.lit) litCount++;
+      }
+      if (newlyLit >= 0) {
+        if (litCount >= 5 && this.awakenedT <= 0) {
+          this.awakenedT = 18;
+          for (const g of this.ribGems) g.lit = true;
+          return {
+            wonderId: id,
+            biomeIndex: bio,
+            noteStep: 6,
+            completed: true,
+            blessing: 'bonesThermal',
+            gust: 'bright',
+            thermalLift: 1.0,
+            burstPos: [this.def.x, this.baseY + 5, this.def.z],
+            burstColor: '#ffd872',
+          };
+        }
+        return {
+          wonderId: id,
+          biomeIndex: bio,
+          noteStep: litCount,
+          burstPos: [this.def.x + this.ribGems[newlyLit].localX, this.baseY + 3.2, this.def.z + this.ribGems[newlyLit].localZ],
+          burstColor: '#ffca6b',
+        };
+      }
+      if (this.awakenedT > 0 && Math.abs(lx) < 8 && Math.abs(lz) < 14 && ly < 36) {
+        return { wonderId: id, biomeIndex: bio, thermalLift: 0.9 };
+      }
+      if (this.awakenedT <= 0 && litCount === this.ribGems.length) {
+        for (const g of this.ribGems) g.lit = false;
+      }
+      return null;
+    }
+
+    // 3. Natural Arch (天生橋): Territorial slipstream surge when gliding/vaulting cleanly under the stone span
+    if (id === 'arch') {
+      if (this.cooldownT <= 0 && Math.abs(lx) < 12.5 && Math.abs(lz) < 5.5 && ly > 0.8 && ly < 19.5 && ctx.mode !== 'swim') {
+        this.cooldownT = 3.2;
+        this.awakenedT = 4.0;
+        const speed = Math.max(1, Math.hypot(ctx.vx, ctx.vz));
+        const dx = speed > 1.2 ? ctx.vx / speed : ctx.lookDirX;
+        const dz = speed > 1.2 ? ctx.vz / speed : ctx.lookDirZ;
+        return {
+          wonderId: id,
+          biomeIndex: bio,
+          noteStep: 4,
+          completed: true,
+          blessing: 'archSurge',
+          gust: 'bright',
+          impulse: [dx * 8.5, 6.2, dz * 8.5],
+          burstPos: [ctx.x, ctx.y + 1.2, ctx.z],
+          burstColor: '#7fffe6',
+        };
+      }
+      return null;
+    }
+
+    // 4. Sunken Gate (沉水古門): Coy when approached swimming, rewards clean aerial glide through the diamond heart
+    if (id === 'gate') {
+      const shyTarget = ctx.mode === 'swim' && distXZ < 12 ? 3.2 : 0;
+      this.gateShyLift += (shyTarget - this.gateShyLift) * Math.min(1, dt * 4.5);
+      if (this.cooldownT <= 0 && Math.abs(lx) < 4.6 && Math.abs(lz) < 3.8 && ly > 4.2 && ly < 13.8 && ctx.mode === 'glide') {
+        this.cooldownT = 3.5;
+        this.awakenedT = 6.0;
+        return {
+          wonderId: id,
+          biomeIndex: bio,
+          noteStep: 5,
+          completed: true,
+          blessing: 'gateLaunch',
+          gust: 'bright',
+          impulse: [ctx.vx * 0.25, 13.5, ctx.vz * 0.25],
+          burstPos: [this.def.x, this.baseY + 7.2, this.def.z],
+          burstColor: '#56f0ff',
+        };
+      }
+      return null;
+    }
+
+    // 5. Ancient Sakura (千年古櫻): Playful 3-tag petal wisp rewarding 18s Petal Grace light gliding
+    if (id === 'sakura' && this.wispMesh && this.wispTargets.length > 0) {
+      if (this.cooldownT <= 0) {
+        const target = this.wispTargets[this.wispStep % this.wispTargets.length];
+        const dWisp = Math.hypot(lx - target.x, lz - target.z);
+        const dyWisp = Math.abs(ly - target.y);
+        if (dWisp < 4.8 && dyWisp < 5.0) {
+          this.wispStep++;
+          this.cooldownT = 0.55;
+          const worldBurst: [number, number, number] = [this.def.x + target.x, this.baseY + target.y, this.def.z + target.z];
+          if (this.wispStep >= this.wispTargets.length) {
+            this.wispStep = 0;
+            this.awakenedT = 18;
+            this.cooldownT = 2.0;
+            return {
+              wonderId: id,
+              biomeIndex: bio,
+              noteStep: 5,
+              completed: true,
+              blessing: 'petalGrace',
+              gust: 'bright',
+              burstPos: worldBurst,
+              burstColor: '#ffb7d5',
+            };
+          }
+          return {
+            wonderId: id,
+            biomeIndex: bio,
+            noteStep: this.wispStep,
+            burstPos: worldBurst,
+            burstColor: '#ffd4e6',
+          };
+        }
+      }
+      return null;
+    }
+
+    // 6. Ice Spire (冰晶尖塔): Mimicking 3-pillar harmonic crystal duet rewarding 18s Ice Glaze downhill speed
+    if (id === 'ice_spire' && this.iceNodes.length > 0) {
+      if (this.awakenedT <= 0 && this.cooldownT <= 0) {
+        const cur = this.iceNodes[this.iceStep];
+        if (cur && Math.hypot(lx - cur.localX, lz - cur.localZ) < 5.2 && Math.abs(ly - cur.localY) < 6.0) {
+          const hitPos: [number, number, number] = [this.def.x + cur.localX, this.baseY + cur.localY, this.def.z + cur.localZ];
+          this.iceStep++;
+          this.cooldownT = 0.45;
+          if (this.iceStep >= this.iceNodes.length) {
+            this.iceStep = 0;
+            this.awakenedT = 18;
+            this.cooldownT = 2.0;
+            return {
+              wonderId: id,
+              biomeIndex: bio,
+              noteStep: 6,
+              completed: true,
+              blessing: 'iceGlaze',
+              gust: 'bright',
+              burstPos: hitPos,
+              burstColor: '#9cf6ff',
+            };
+          }
+          return {
+            wonderId: id,
+            biomeIndex: bio,
+            noteStep: this.iceStep,
+            burstPos: hitPos,
+            burstColor: '#7ee8ff',
+          };
+        }
+      }
+      return null;
+    }
+
+    return null;
+  }
+
+  /** Pure spatial query (0..1) for awakened Wonder thermals (Spirit Tree spore column & Bones rib corridor). */
+  sampleThermal(x: number, y: number, z: number): number {
+    if (this.awakenedT <= 0) return 0;
+    const lx = x - this.def.x;
+    const ly = y - this.baseY;
+    const lz = z - this.def.z;
+    if (this.def.id === 'spirittree') {
+      return Math.hypot(lx, lz) < 17 && ly > -8 && ly < 46 ? 0.95 : 0;
+    }
+    if (this.def.id === 'bones') {
+      return Math.abs(lx) < 9 && Math.abs(lz) < 15 && ly > -5 && ly < 38 ? 0.9 : 0;
+    }
+    return 0;
+  }
+
+  getInteractionState(): WonderInteractionSnapshot {
+    const id = this.def.id;
+    if (id === 'spirittree') {
+      return { id, progress: this.calmTrust, target: 1, awakened: this.awakenedT > 0, startled: this.startledT > 0, activeNodePos: [this.def.x, this.baseY + 8, this.def.z] };
+    }
+    if (id === 'bones') {
+      const lit = this.ribGems.filter((g) => g.lit).length;
+      const next = this.ribGems.find((g) => !g.lit);
+      return {
+        id,
+        progress: lit,
+        target: 5,
+        awakened: this.awakenedT > 0,
+        startled: this.gustCooldownT > 0,
+        activeNodePos: next ? [this.def.x + next.localX, this.baseY + 3, this.def.z + next.localZ] : null,
+      };
+    }
+    if (id === 'sakura') {
+      const tgt = this.wispTargets[this.wispStep % this.wispTargets.length];
+      return {
+        id,
+        progress: this.wispStep,
+        target: this.wispTargets.length,
+        awakened: this.awakenedT > 0,
+        startled: false,
+        activeNodePos: tgt ? [this.def.x + tgt.x, this.baseY + tgt.y, this.def.z + tgt.z] : null,
+      };
+    }
+    if (id === 'ice_spire') {
+      const cur = this.iceNodes[this.iceStep % this.iceNodes.length];
+      return {
+        id,
+        progress: this.iceStep,
+        target: this.iceNodes.length,
+        awakened: this.awakenedT > 0,
+        startled: false,
+        activeNodePos: cur ? [this.def.x + cur.localX, this.baseY + cur.localY, this.def.z + cur.localZ] : null,
+      };
+    }
+    return {
+      id,
+      progress: this.awakenedT > 0 ? 1 : 0,
+      target: 1,
+      awakened: this.awakenedT > 0,
+      startled: this.gateShyLift > 0.5,
+      activeNodePos: [this.def.x, this.baseY + (id === 'gate' ? 7.2 : 10), this.def.z],
+    };
   }
 }

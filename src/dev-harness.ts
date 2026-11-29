@@ -7,7 +7,8 @@ import type { GameMap } from './map';
 import type { Mode, Player, WorldQuery } from './player';
 import type { Terrain } from './terrain';
 import type { QualityMode } from './ultra-quality';
-import type { Tower } from './world';
+import type { BirdFlocks, Tower } from './world';
+import type { EchoButterfly, EchoForge } from './echo-flight';
 
 export type GameState = 'title' | 'play' | 'cinematic' | 'vista' | 'map';
 export type PoiFocusKind = 'none' | 'wonder';
@@ -38,6 +39,10 @@ export interface DevGame {
   orbs: Orbs;
   updrafts: Updraft[];
   courses: RingCourse[];
+  birdFlocks: BirdFlocks;
+  echoButterfly: EchoButterfly;
+  echoForge: EchoForge;
+  wonderRewards: Set<string>;
   world: WorldQuery;
   camera: THREE.PerspectiveCamera;
   BIOMES: readonly BiomeDef[];

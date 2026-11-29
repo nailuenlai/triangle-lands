@@ -50,6 +50,11 @@ export interface MapViewState {
   centerZ: number;
 }
 
+export interface MapPin {
+  x: number;
+  z: number;
+}
+
 /**
  * Topographic parchment map blanketed in layered fog of war.
  * Passing through terrain parts a small ribbon of mist, resonating with an
@@ -60,6 +65,7 @@ export class GameMap {
   static readonly MIN_ZOOM = 1;
   static readonly MAX_ZOOM = 4;
   static readonly REGIONAL_ZOOM = 2.6;
+  static readonly MAX_PINS = 3;
 
   private terrainImg = document.createElement('canvas');
   private fogBase = document.createElement('canvas');
@@ -80,6 +86,7 @@ export class GameMap {
   private trailCache = '';
 
   private reveals: Reveal[] = [];
+  private pins: MapPin[] = [];
   private dirty = true;
 
   private zoom = 1;
@@ -565,6 +572,56 @@ export class GameMap {
     return [cx + (nx - 0.5) * span, cz + (ny - 0.5) * span];
   }
 
+  getPins(): readonly MapPin[] {
+    return this.pins;
+  }
+
+  setPins(pins: readonly MapPin[]) {
+    this.pins = pins
+      .slice(0, GameMap.MAX_PINS)
+      .filter((p) => Number.isFinite(p.x) && Number.isFinite(p.z))
+      .map((p) => ({
+        x: Math.max(-HALF * 0.96, Math.min(HALF * 0.96, p.x)),
+        z: Math.max(-HALF * 0.96, Math.min(HALF * 0.96, p.z)),
+      }));
+  }
+
+  clearPins() {
+    this.pins.length = 0;
+  }
+
+  /**
+   * Toggles a vermilion Origami Triangle Pin at world (wx, wz).
+   * Tapping near an existing pin lifts it; otherwise drops a new pin (FIFO-capped at 3).
+   */
+  togglePinAtWorld(wx: number, wz: number): { placed: boolean; count: number } {
+    const hitR = 24 / Math.max(1, this.zoom);
+    let hitIdx = -1;
+    let bestD = hitR;
+    for (let i = 0; i < this.pins.length; i++) {
+      const d = Math.hypot(this.pins[i].x - wx, this.pins[i].z - wz);
+      if (d < bestD) {
+        bestD = d;
+        hitIdx = i;
+      }
+    }
+    if (hitIdx >= 0) {
+      this.pins.splice(hitIdx, 1);
+      return { placed: false, count: this.pins.length };
+    }
+    if (this.pins.length >= GameMap.MAX_PINS) this.pins.shift();
+    this.pins.push({
+      x: Math.max(-HALF * 0.96, Math.min(HALF * 0.96, wx)),
+      z: Math.max(-HALF * 0.96, Math.min(HALF * 0.96, wz)),
+    });
+    return { placed: true, count: this.pins.length };
+  }
+
+  togglePinAtClient(canvas: HTMLCanvasElement, clientX: number, clientY: number): { placed: boolean; count: number } {
+    const [wx, wz] = this.canvasToWorld(canvas, clientX, clientY, false);
+    return this.togglePinAtWorld(wx, wz);
+  }
+
   zoomAroundClientPoint(
     canvas: HTMLCanvasElement,
     clientX: number,
@@ -753,6 +810,11 @@ export class GameMap {
     }
     ctx.restore();
 
+    // 8b. Player-placed vermilion Origami Triangle Pins & hand-drawn triangulation chords
+    if (this.pins.length > 0) {
+      this.drawOrigamiPins(ctx, size, time, mu, playerPose);
+    }
+
     // 9. Explorer current position & facing direction (drawn crisp above landmarks)
     if (playerPose) {
       const [px, py] = this.worldToCanvas(playerPose.x, playerPose.z, size);
@@ -760,6 +822,89 @@ export class GameMap {
         this.drawPlayerMarker(ctx, px, py, playerPose.facing, playerPose.camYaw, time, mu);
       }
     }
+  }
+
+  /** Renders up to 3 vermilion Origami Pins, bearing sightlines, and a 3-pin survey triangle centroid. */
+  private drawOrigamiPins(
+    ctx: CanvasRenderingContext2D,
+    size: number,
+    time: number,
+    u: number,
+    playerPose?: MapPlayerPose,
+  ) {
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    const pts = this.pins.map((p) => this.worldToCanvas(p.x, p.z, size));
+
+    // Delicate vermilion ink bearing lines from explorer to pins (or between pins when 2..3 are placed)
+    ctx.setLineDash([1.1 * u, 1.0 * u]);
+    ctx.lineWidth = Math.max(1.0, 0.24 * u);
+    if (playerPose) {
+      const [px, py] = this.worldToCanvas(playerPose.x, playerPose.z, size);
+      ctx.strokeStyle = 'rgba(214, 72, 46, 0.28)';
+      for (const [x, y] of pts) {
+        ctx.beginPath();
+        ctx.moveTo(px, py);
+        ctx.lineTo(x, y);
+        ctx.stroke();
+      }
+    }
+    if (pts.length >= 2) {
+      ctx.strokeStyle = 'rgba(214, 72, 46, 0.54)';
+      ctx.beginPath();
+      ctx.moveTo(pts[0][0], pts[0][1]);
+      for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+      if (pts.length === 3) ctx.closePath();
+      ctx.stroke();
+    }
+    ctx.setLineDash([]);
+
+    // When 3 pins form a surveyor's triangle, ink a tiny crosshair at their geometric centroid
+    if (pts.length === 3) {
+      const cx = (pts[0][0] + pts[1][0] + pts[2][0]) / 3;
+      const cy = (pts[0][1] + pts[1][1] + pts[2][1]) / 3;
+      const r = 0.72 * u;
+      ctx.strokeStyle = 'rgba(186, 54, 34, 0.72)';
+      ctx.lineWidth = Math.max(1.0, 0.22 * u);
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.moveTo(cx - r * 1.45, cy);
+      ctx.lineTo(cx + r * 1.45, cy);
+      ctx.moveTo(cx, cy - r * 1.45);
+      ctx.lineTo(cx, cy + r * 1.45);
+      ctx.stroke();
+    }
+
+    // Crisp vermilion origami triangle pins with parchment halo
+    const pulse = 0.5 + 0.5 * Math.sin(time * 3.0);
+    for (const [x, y] of pts) {
+      const r = 1.25 * u;
+      ctx.strokeStyle = `rgba(218, 74, 48, ${0.32 + pulse * 0.24})`;
+      ctx.lineWidth = Math.max(1.0, 0.22 * u);
+      ctx.beginPath();
+      ctx.arc(x, y, r * (1.28 + pulse * 0.22), 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.moveTo(x, y - r * 1.25);
+      ctx.lineTo(x + r * 1.02, y + r * 0.85);
+      ctx.lineTo(x - r * 1.02, y + r * 0.85);
+      ctx.closePath();
+      ctx.strokeStyle = '#fff9ee';
+      ctx.lineWidth = Math.max(1.8, 0.5 * u);
+      ctx.stroke();
+      ctx.fillStyle = '#d94832';
+      ctx.fill();
+
+      // Tiny inner origami fold highlight
+      ctx.fillStyle = '#fff9ee';
+      ctx.beginPath();
+      ctx.arc(x, y + r * 0.14, 0.26 * u, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
   }
 
   /** Draws resonated shrine chords, Wonder-gilded chords, closed △ domains, dashed medians & centroid ▽ seals. */
