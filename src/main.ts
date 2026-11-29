@@ -19,131 +19,42 @@ import {
   type WorldQuery,
 } from './player';
 import { Input } from './input';
-import { GameMap, type MapPin } from './map';
+import { GameMap } from './map';
+import { MapController, bindMapDom } from './map-controller';
 import { NatureAudio } from './audio';
 import { Particles, AmbientMotes } from './fx';
 import { createWilds, RingCourse, type CourseEvent, type OrbsPlayerContext } from './collectibles';
 import { updateCelTime, updateDayNight, updateBiomeAtmosphere, celUniforms, DAY_PRESETS } from './cel';
-import { BIOMES, BIOME_COUNT, sampleBiomeWeights, sampleDominantBiome } from './biomes';
+import { BIOMES, BIOME_COUNT, sampleBiomeWeights } from './biomes';
 import { WONDER_DEFS, Wonder } from './landmarks';
 import { EchoButterfly, EchoForge } from './echo-flight';
 import { WorldResonance } from './world-resonance';
 import { DiscoveryDirector, MOMENT_DEFS } from './discovery';
 import { CameraRig } from './camera-rig';
+import { SaveStore, computeStaminaMax, type SaveWorldPorts } from './save-store';
+import { CompassHud } from './compass';
+import { WordlessHud } from './hud';
 import { UltraQualityPipeline, type QualityMode } from './ultra-quality';
 import type { DevGame, GameState } from './dev-harness';
 
-// ------------------------------------------------------------ DOM
+// ------------------------------------------------------------ DOM & HUD
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const canvas = $<HTMLCanvasElement>('scene');
-const hud = $('hud');
-const hudLeft = $('hud-left');
 const titleScreen = $('title-screen');
 const titleProgress = $('title-progress');
 const mapOverlay = $('map-overlay');
 const mapCanvas = $<HTMLCanvasElement>('map-canvas');
-const btnInteract = $('btn-interact');
-const iconResonate = $('icon-resonate');
-const iconVista = $('icon-vista');
-const iconReturn = $('icon-return');
-const btnJump = $('btn-jump');
-const iconJump = $('icon-jump');
-const iconGlide = $('icon-glide');
-const iconLeap = $('icon-leap');
-const btnSprint = $('btn-sprint');
-const iconSprint = $('icon-sprint');
-const iconDive = $('icon-dive');
-const btnQuality = $('btn-quality');
-const iconQualityStd = $('icon-quality-std');
-const iconQualityUltra = $('icon-quality-ultra');
-const btnTime = $('btn-time');
-const timeIcons = {
-  morning: $('icon-time-morning'),
-  sunset: $('icon-time-sunset'),
-  night: $('icon-time-night'),
-  dawn: $('icon-time-dawn'),
-};
-const btnAudio = $('btn-audio');
-const iconAudioOn = $('icon-audio-on');
-const iconAudioOff = $('icon-audio-off');
-const btnMap = $('btn-map');
 const btnMapLocate = $<HTMLButtonElement>('btn-map-locate');
 const btnMapZoomIn = $<HTMLButtonElement>('btn-map-zoom-in');
 const btnMapZoomOut = $<HTMLButtonElement>('btn-map-zoom-out');
-const towerPill = $('tower-count');
-const towerNum = $('tower-count-num');
-const orbNum = $('orb-count-num');
-const orbTotal = $('orb-count-total');
-const orbPill = $('orb-count');
-const orbRingSegs = document.getElementById('orb-ring-segs') as unknown as SVGGElement;
-const compassStrip = $('compass-strip');
-const onboardHint = $('onboard-hint');
-const staminaEl = $('stamina');
-const staminaFg = document.getElementById('stamina-fg') as unknown as SVGCircleElement;
-const staminaBg = document.getElementById('stamina-bg') as unknown as SVGCircleElement;
-const speedlines = $('speedlines');
-const exhaustVignette = $('exhaust-vignette');
-const poiFocusEl = $('poi-focus');
-const letterboxEl = $('letterbox');
-const momentFrameEl = $('moment-frame');
-const trialEl = $('trial');
-const trialDotsEl = $('trial-dots');
-const trialCount = $('trial-count');
-const trialBar = $('trial-bar');
-const fxLayer = $('fx-layer');
-const actionCueEl = $('action-cue');
-const cueGlideSvg = $('cue-glide');
-const cueUpdraftSvg = $('cue-updraft');
 
-// Build 5 circular arc segments around the orb icon (each 5 orbs = stamina upgrade)
-const orbSegEls: SVGPathElement[] = [];
-{
-  const cx = 16, cy = 16, r = 13.4;
-  const gap = 0.24;
-  const step = (Math.PI * 2) / 5;
-  for (let i = 0; i < 5; i++) {
-    const a0 = i * step + gap / 2;
-    const a1 = (i + 1) * step - gap / 2;
-    const x0 = cx + Math.cos(a0) * r, y0 = cy + Math.sin(a0) * r;
-    const x1 = cx + Math.cos(a1) * r, y1 = cy + Math.sin(a1) * r;
-    const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-    p.setAttribute('d', `M ${x0.toFixed(2)} ${y0.toFixed(2)} A ${r} ${r} 0 0 1 ${x1.toFixed(2)} ${y1.toFixed(2)}`);
-    p.setAttribute('class', 'orb-seg');
-    orbRingSegs.appendChild(p);
-    orbSegEls.push(p);
-  }
-}
+let state: GameState = 'title';
+const hud = new WordlessHud({ isPlaying: () => state === 'play' });
 
 // ------------------------------------------------------------ Save & Settings
-const SAVE_KEY = 'triangle-explorer-v2';
-const MUTE_KEY = 'triangle-explorer-muted';
-const QUALITY_KEY = 'triangle-explorer-quality';
-interface SaveData {
-  discovered: number[];
-  activated: number[];
-  pos?: [number, number, number];
-  orbs?: number[];
-  courses?: number[];
-  discoveredCourses?: number[];
-  tips?: string[];
-  explored?: string;
-  visitedBiomes?: number[];
-  wonders?: string[];
-  moments?: string[];
-  pins?: MapPin[];
-}
-const loadSave = (): SaveData | null => {
-  try { return JSON.parse(localStorage.getItem(SAVE_KEY) || 'null'); } catch { return null; }
-};
-
-const audio = new NatureAudio(localStorage.getItem(MUTE_KEY) === '1');
-function syncAudioUI() {
-  const m = audio.muted;
-  btnAudio.classList.toggle('muted', m);
-  iconAudioOn.hidden = m;
-  iconAudioOff.hidden = !m;
-}
-syncAudioUI();
+const saveStore = new SaveStore();
+const audio = new NatureAudio(saveStore.isMuted());
+hud.syncAudio(audio.muted);
 
 // ------------------------------------------------------------ Renderer / scene / post-processing
 const isTouch = matchMedia('(pointer: coarse)').matches;
@@ -253,20 +164,6 @@ const DAY_DURATION = 360;
 let timeOfDay = 0.39; // bright late-morning start
 let timePresetIdx = 0;
 let timeGlide: { from: number; delta: number; t: number; dur: number } | null = null;
-let lastTimePhase: 'morning' | 'sunset' | 'night' | 'dawn' = 'morning';
-
-function syncTimeIcon(phase: 'morning' | 'sunset' | 'night' | 'dawn') {
-  timeIcons.morning.hidden = phase !== 'morning';
-  timeIcons.sunset.hidden = phase !== 'sunset';
-  timeIcons.night.hidden = phase !== 'night';
-  timeIcons.dawn.hidden = phase !== 'dawn';
-  if (phase !== lastTimePhase) {
-    lastTimePhase = phase;
-    btnTime.classList.remove('spin');
-    void btnTime.offsetWidth;
-    btnTime.classList.add('spin');
-  }
-}
 
 function applyDayNight(tod: number) {
   const dn = updateDayNight(tod);
@@ -275,7 +172,7 @@ function applyDayNight(tod: number) {
   hemi.groundColor.copy(dn.hemiGround);
   hemi.intensity = dn.hemiIntensity;
   bloomPass.strength = dn.bloomStrength;
-  syncTimeIcon(dn.phase);
+  hud.syncTimePhase(dn.phase);
 }
 applyDayNight(timeOfDay);
 
@@ -406,248 +303,50 @@ const world: WorldQuery = {
 
 // ------------------------------------------------------------ Input
 const input = new Input($('touch-layer'), $('joystick'), $('joy-knob'));
-input.bindButton(btnJump, () => { audio.unlock(); input.jump = true; });
-input.bindHold(btnSprint, () => audio.unlock());
-input.bindButton(btnInteract, () => { audio.unlock(); input.action = true; });
-input.bindButton(btnMap, () => { audio.unlock(); input.map = true; });
-input.bindButton($('btn-map-close'), () => closeMap());
-input.bindButton(btnMapZoomIn, () => {
-  if (state !== 'map') return;
-  const cur = gameMap.getTargetView();
-  if (!gameMap.isZoomed()) {
-    gameMap.focusOn(player.pos.x, player.pos.z, GameMap.REGIONAL_ZOOM);
-  } else {
-    gameMap.setView(Math.min(GameMap.MAX_ZOOM, cur.zoom * 1.45), cur.centerX, cur.centerZ);
-  }
-  syncMapControls();
-});
-input.bindButton(btnMapZoomOut, () => {
-  if (state !== 'map') return;
-  const cur = gameMap.getTargetView();
-  if (cur.zoom <= 2.0) {
-    gameMap.resetView(false);
-  } else {
-    gameMap.setView(cur.zoom / 1.45, cur.centerX, cur.centerZ);
-  }
-  syncMapControls();
-});
-input.bindButton(btnMapLocate, () => {
-  if (state !== 'map') return;
-  const cur = gameMap.getTargetView();
-  if (!gameMap.isZoomed()) {
-    gameMap.focusOn(player.pos.x, player.pos.z, GameMap.REGIONAL_ZOOM);
-  } else if (Math.hypot(cur.centerX - player.pos.x, cur.centerZ - player.pos.z) < 12) {
-    gameMap.resetView(false);
-  } else {
-    gameMap.focusOn(player.pos.x, player.pos.z, cur.zoom);
-  }
-  syncMapControls();
-});
-mapOverlay.addEventListener('pointerdown', (e) => {
-  if (e.target === mapOverlay) closeMap();
-});
-
-// Direct touch & mouse gestures on the parchment map: pinch-to-zoom, drag-to-pan, double-tap & wheel zoom
-{
-  const pointers = new Map<number, { x: number; y: number }>();
-  let pinchStartDist = 0;
-  let pinchStartZoom = 1;
-  let pinchLastMid = { x: 0, y: 0 };
-  let panLast = { x: 0, y: 0 };
-  let tapStart = { x: 0, y: 0, t: 0, moved: false };
-  let lastTap = { x: 0, y: 0, t: 0 };
-
-  const preventMapTouch = (e: Event) => e.preventDefault();
-  mapCanvas.addEventListener('touchstart', preventMapTouch, { passive: false });
-  mapCanvas.addEventListener('touchmove', preventMapTouch, { passive: false });
-  mapCanvas.addEventListener('touchend', preventMapTouch, { passive: false });
-
-  mapCanvas.addEventListener('pointerdown', (e) => {
-    if (state !== 'map') return;
-    e.preventDefault();
-    e.stopPropagation();
-    try { mapCanvas.setPointerCapture(e.pointerId); } catch { /* synthetic or ended pointer */ }
-    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-
-    if (pointers.size === 1) {
-      panLast = { x: e.clientX, y: e.clientY };
-      tapStart = { x: e.clientX, y: e.clientY, t: performance.now(), moved: false };
-      if (gameMap.isZoomed()) mapCanvas.classList.add('panning');
-    } else if (pointers.size === 2) {
-      const pts = [...pointers.values()];
-      pinchStartDist = Math.max(12, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
-      pinchStartZoom = gameMap.getView().zoom;
-      pinchLastMid = { x: (pts[0].x + pts[1].x) * 0.5, y: (pts[0].y + pts[1].y) * 0.5 };
-      tapStart.moved = true;
-      mapCanvas.classList.add('panning');
-    }
-  });
-
-  mapCanvas.addEventListener('pointermove', (e) => {
-    if (state !== 'map' || !pointers.has(e.pointerId)) return;
-    e.preventDefault();
-    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-
-    if (pointers.size === 1) {
-      const dx = e.clientX - panLast.x;
-      const dy = e.clientY - panLast.y;
-      panLast = { x: e.clientX, y: e.clientY };
-      if (Math.hypot(e.clientX - tapStart.x, e.clientY - tapStart.y) > 8) {
-        tapStart.moved = true;
-      }
-      if (gameMap.getView().zoom > 1.01) {
-        gameMap.panByCanvasDelta(mapCanvas, dx, dy);
-      }
-    } else if (pointers.size === 2) {
-      const pts = [...pointers.values()];
-      const dist = Math.max(12, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
-      const midX = (pts[0].x + pts[1].x) * 0.5;
-      const midY = (pts[0].y + pts[1].y) * 0.5;
-      gameMap.panByCanvasDelta(mapCanvas, midX - pinchLastMid.x, midY - pinchLastMid.y);
-      pinchLastMid = { x: midX, y: midY };
-      const nextZoom = pinchStartZoom * (dist / pinchStartDist);
-      gameMap.zoomAroundClientPoint(mapCanvas, midX, midY, nextZoom, true);
-      syncMapControls();
-    }
-  });
-
-  let singleTapTimer = 0;
-
-  const dropPinAt = (clientX: number, clientY: number) => {
-    if (state !== 'map') return;
-    audio.unlock();
-    const res = gameMap.togglePinAtClient(mapCanvas, clientX, clientY);
-    audio.playPinDrop(res.placed);
-    gameMap.draw(mapCanvas, towers, elapsed, visitedBiomes, wonders, playerMapPose());
-    updateCompass();
-    save();
-  };
-
-  const endMapPointer = (e: PointerEvent) => {
-    if (!pointers.has(e.pointerId)) return;
-    const wasSingle = pointers.size === 1;
-    pointers.delete(e.pointerId);
-    if (pointers.size === 1) {
-      const [rem] = pointers.values();
-      panLast = { x: rem.x, y: rem.y };
-      tapStart.moved = true;
-    } else if (pointers.size === 0) {
-      mapCanvas.classList.remove('panning');
-      const now = performance.now();
-      if (wasSingle && !tapStart.moved && now - tapStart.t < 280 && state === 'map') {
-        if (now - lastTap.t < 360 && Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y) < 36) {
-          if (singleTapTimer) { window.clearTimeout(singleTapTimer); singleTapTimer = 0; }
-          if (gameMap.isZoomed()) {
-            gameMap.resetView(false);
-          } else {
-            gameMap.zoomAroundClientPoint(mapCanvas, e.clientX, e.clientY, GameMap.REGIONAL_ZOOM, false);
-          }
-          syncMapControls();
-          lastTap.t = 0;
-        } else {
-          lastTap = { x: e.clientX, y: e.clientY, t: now };
-          const cx = e.clientX;
-          const cy = e.clientY;
-          if (singleTapTimer) window.clearTimeout(singleTapTimer);
-          singleTapTimer = window.setTimeout(() => {
-            singleTapTimer = 0;
-            dropPinAt(cx, cy);
-          }, 270);
-        }
-      }
-    }
-  };
-  mapCanvas.addEventListener('pointerup', endMapPointer);
-  mapCanvas.addEventListener('pointercancel', endMapPointer);
-  mapCanvas.addEventListener('contextmenu', (e) => {
-    if (state !== 'map') return;
-    e.preventDefault();
-    if (singleTapTimer) { window.clearTimeout(singleTapTimer); singleTapTimer = 0; }
-    dropPinAt(e.clientX, e.clientY);
-  });
-
-  mapCanvas.addEventListener('wheel', (e) => {
-    if (state !== 'map') return;
-    e.preventDefault();
-    const factor = e.deltaY < 0 ? 1.25 : 1 / 1.25;
-    gameMap.zoomAroundClientPoint(mapCanvas, e.clientX, e.clientY, gameMap.getTargetView().zoom * factor, false);
-    syncMapControls();
-  }, { passive: false });
-}
-
-hudLeft.addEventListener('pointerdown', (e) => {
-  e.stopPropagation();
-  wakeHud(4500);
-});
+input.bindButton(hud.btnJump, () => { audio.unlock(); input.jump = true; });
+input.bindHold(hud.btnSprint, () => audio.unlock());
+input.bindButton(hud.btnInteract, () => { audio.unlock(); input.action = true; });
+input.bindButton(hud.btnMap, () => { audio.unlock(); input.map = true; });
 
 function cycleTimeOfDay() {
   timePresetIdx = (timePresetIdx + 1) % DAY_PRESETS.length;
   const preset = DAY_PRESETS[timePresetIdx];
   const delta = ((preset.t - timeOfDay) % 1 + 1) % 1;
   timeGlide = { from: timeOfDay, delta: delta < 0.02 ? delta + 1 : delta, t: 0, dur: 1.5 };
-  syncTimeIcon(preset.phase);
+  hud.syncTimePhase(preset.phase);
   audio.playTimeShift(preset.phase);
 }
-input.bindButton(btnQuality, () => {
+input.bindButton(hud.btnQuality, () => {
   audio.unlock();
   toggleQualityMode();
 });
-input.bindButton(btnTime, () => {
+input.bindButton(hud.btnTime, () => {
   audio.unlock();
   if (state === 'play' || state === 'vista') cycleTimeOfDay();
 });
-input.bindButton(btnAudio, () => {
+input.bindButton(hud.btnAudio, () => {
   const m = audio.toggleMute();
-  localStorage.setItem(MUTE_KEY, m ? '1' : '0');
-  syncAudioUI();
+  saveStore.setMuted(m);
+  hud.syncAudio(m);
 });
 input.onFirstMove = () => {
   audio.unlock();
-  dismissOnboardHint();
+  hud.dismissOnboardHint();
 };
 document.body.classList.toggle('touch', isTouch);
 
 // ------------------------------------------------------------ State
-let state: GameState = 'title';
 let nearTower: Tower | null = null;
 let lastNearShrineIdx = -1;
-let mapAnimating = false;
 let elapsed = 0;
 let allDoneShown = false;
 let everythingShown = false;
 const tipsShown = new Set<string>();
 const curBiomeWeights = new Float32Array(BIOME_COUNT);
-let hudQuietTimer = 0;
-let letterboxTimer = 0;
-let onboardShowTimer = 0;
-let staminaForceT = 0;
-let staminaUpgradeT = 0;
-let glideCuePlayed = false;
 
-// ------------------------------------------------------------ Wordless UI & FX helpers
-function wakeHud(ms = 4800) {
-  hudLeft.classList.remove('quiet');
-  clearTimeout(hudQuietTimer);
-  hudQuietTimer = window.setTimeout(() => {
-    if (state === 'play') hudLeft.classList.add('quiet');
-  }, ms);
-}
-
-function dismissOnboardHint() {
-  clearTimeout(onboardShowTimer);
-  onboardHint.classList.remove('show');
-  onboardHint.classList.add('gone');
-}
-
-function triggerLetterbox(ms = 2400) {
-  clearTimeout(letterboxTimer);
-  letterboxEl.classList.add('show');
-  letterboxTimer = window.setTimeout(() => {
-    letterboxEl.classList.remove('show');
-  }, ms);
-}
-
+// ------------------------------------------------------------ Screen-space projection & counters
 const projV = new THREE.Vector3();
+const headPos = new THREE.Vector3();
 function toScreen(p: THREE.Vector3): { x: number; y: number; ok: boolean } {
   projV.copy(p).project(camera);
   return {
@@ -659,310 +358,67 @@ function toScreen(p: THREE.Vector3): { x: number; y: number; ok: boolean } {
 
 function spawnPickupRipple(p: THREE.Vector3, color: string, scale = 3.2) {
   const s = toScreen(p);
-  if (!s.ok) return;
-  const el = document.createElement('div');
-  el.className = 'pickup-ripple';
-  el.style.left = `${s.x}px`;
-  el.style.top = `${s.y}px`;
-  el.style.color = color;
-  el.style.setProperty('--s', String(scale));
-  fxLayer.appendChild(el);
-  window.setTimeout(() => el.remove(), 700);
-}
-
-/** Smoothly flies glowing screen-space light-motes along a curved arc to a HUD element. */
-function spawnFlyMotes(
-  fromX: number, fromY: number,
-  targetEl: HTMLElement,
-  color: string,
-  opts: { count?: number; star?: boolean; dur?: number; onArrive?: () => void } = {},
-) {
-  const rect = targetEl.getBoundingClientRect();
-  if (rect.width === 0 && rect.height === 0) {
-    opts.onArrive?.();
-    return;
-  }
-  const tx = rect.left + rect.width * 0.5;
-  const ty = rect.top + rect.height * 0.5;
-  const count = opts.count ?? 1;
-  const dur = opts.dur ?? 680;
-  let arrived = false;
-
-  for (let i = 0; i < count; i++) {
-    const el = document.createElement('div');
-    el.className = opts.star ? 'fly-mote star' : 'fly-mote';
-    el.style.background = color;
-    el.style.boxShadow = `0 0 12px ${color}, 0 0 4px #ffffff`;
-    fxLayer.appendChild(el);
-
-    const delay = i * 65;
-    const spread = (i - (count - 1) * 0.5) * 44;
-    const mx = (fromX + tx) * 0.5 + spread + (Math.random() - 0.5) * 32;
-    const my = Math.min(fromY, ty) - 48 - Math.random() * 44;
-    const start = performance.now() + delay;
-
-    const tick = (now: number) => {
-      const raw = (now - start) / dur;
-      if (raw < 0) {
-        el.style.opacity = '0';
-        requestAnimationFrame(tick);
-        return;
-      }
-      if (raw >= 1) {
-        el.remove();
-        if (!arrived) {
-          arrived = true;
-          opts.onArrive?.();
-        }
-        return;
-      }
-      const t = raw * raw * (3 - 2 * raw);
-      const u = 1 - t;
-      const x = u * u * fromX + 2 * u * t * mx + t * t * tx;
-      const y = u * u * fromY + 2 * u * t * my + t * t * ty;
-      const sc = 0.7 + Math.sin(t * Math.PI) * 0.65;
-      el.style.opacity = String(Math.min(1, (1 - raw) * 3.5));
-      el.style.transform = `translate(${x}px, ${y}px) scale(${sc})`;
-      requestAnimationFrame(tick);
-    };
-    requestAnimationFrame(tick);
-  }
-}
-
-function pingEl(el: HTMLElement, cls: string) {
-  el.classList.remove(cls);
-  void el.offsetWidth;
-  el.classList.add(cls);
-}
-
-function updateOrbRing(justUpgraded = false) {
-  const rem = orbs.count % 5;
-  const lit = justUpgraded ? 5 : rem;
-  for (let i = 0; i < 5; i++) {
-    orbSegEls[i].classList.toggle('lit', i < lit);
-  }
+  if (s.ok) hud.spawnPickupRipple(s.x, s.y, color, scale);
 }
 
 function updateCounter() {
-  const n = towers.filter((t) => t.activated).length;
-  towerNum.textContent = String(n);
-  towerPill.classList.toggle('complete', n >= towers.length);
-  orbNum.textContent = String(orbs.count);
-  orbTotal.textContent = `/ ${orbs.total}`;
-  updateOrbRing();
-}
-
-function triggerStaminaUpgradeVisual(fromOrbPill = false) {
-  staminaForceT = 2.9;
-  staminaUpgradeT = 1.3;
-  staminaEl.classList.remove('upgraded');
-  void staminaEl.offsetWidth;
-  staminaEl.classList.add('upgraded');
-  if (fromOrbPill) {
-    const r = orbPill.getBoundingClientRect();
-    spawnFlyMotes(r.left + r.width * 0.5, r.top + r.height * 0.5, staminaEl, '#8dff9a', {
-      count: 3,
-      dur: 560,
-    });
-  }
+  hud.updateCounters(towers.filter((t) => t.activated).length, towers.length, orbs.count, orbs.total);
 }
 
 // ------------------------------------------------------------ Progress & Save
 function staminaMaxFor() {
-  const act = towers.filter((t) => t.activated).length;
-  return 100 + act * 15 + Math.floor(orbs.count / 5) * 10;
+  return computeStaminaMax(towers.filter((t) => t.activated).length, orbs.count);
 }
 
-function resetPlayer() {
-  player.staminaMax = staminaMaxFor();
-  player.place(START_POS.x, terrain.height(START_POS.x, START_POS.z), START_POS.z);
-  player.facing = Math.PI;
-  cameraRig.reset(0); // face north across the valley toward breadcrumb orb trail
+function getSaveWorldPorts(): SaveWorldPorts {
+  return {
+    terrain,
+    sampleGround: (x, z) => world.ground(x, z, 0),
+    revealRadius: REVEAL_RADIUS,
+    shrines: towers,
+    wonders,
+    updrafts,
+    orbs,
+    courses,
+    tipsShown,
+    map: gameMap,
+    player,
+    discovery,
+    resonance: worldResonance,
+    camera: cameraRig,
+    onResetTransient: () => {
+      courseDoneAt.clear();
+      activeCourse = null;
+      orbCombo = 0;
+      orbComboT = 0;
+    },
+    onHydrated: (x, z) => {
+      sampleBiomeWeights(x, z, curBiomeWeights);
+      updateBiomeAtmosphere(curBiomeWeights, 1, true);
+    },
+  };
 }
 
 function applySave() {
-  const s = loadSave();
-  gameMap.reset();
-  worldResonance.reset();
-  towers.forEach((t) => { t.discovered = false; t.setActivated(false); });
-  wonders.forEach((w) => { w.discovered = false; });
-  updrafts.forEach((u) => { if (u.towerIndex >= 0 || u.nexusTag) u.active = false; });
-  orbs.defs.forEach((d, i) => { orbs.setCollected(i, false); if (d.kind === 'reward') orbs.hide(i); });
-  courses.forEach((c) => { c.discovered = false; c.setDone(false); });
-  courseDoneAt.clear();
-  tipsShown.clear();
-  if (s) {
-    s.discovered.forEach((i) => towers[i] && (towers[i].discovered = true));
-    s.activated.forEach((i) => {
-      const t = towers[i];
-      if (!t) return;
-      t.setActivated(true);
-      t.discovered = true;
-      gameMap.addReveal(t.def.x, t.def.z, REVEAL_RADIUS, 1);
-      const u = updrafts.find((u) => u.towerIndex === i);
-      if (u) u.active = true;
-    });
-    (s.orbs ?? []).forEach((i) => i < orbs.total && orbs.setCollected(i, true));
-    (s.discoveredCourses ?? []).forEach((i) => { if (courses[i]) courses[i].discovered = true; });
-    (s.courses ?? []).forEach((i) => courses[i]?.setDone(true));
-    (s.tips ?? []).forEach((t) => tipsShown.add(t));
-    (s.wonders ?? []).forEach((id) => {
-      const w = wonders.find((x) => x.def.id === id);
-      if (w) w.discovered = true;
-    });
-    gameMap.loadTrail(s.explored);
-    gameMap.setPins(s.pins ?? []);
-    worldResonance.syncNexuses(false);
-  }
-  resetPlayer();
-  if (s?.pos) {
-    const gx = s.pos[0], gz = s.pos[2];
-    const gy = Math.max(world.ground(gx, gz, 0), WATER_LEVEL - 1.1);
-    player.place(gx, gy, gz);
-  }
-  const startBio = sampleDominantBiome(player.pos.x, player.pos.z).index;
-  discovery.reset(startBio, s ? { visitedBiomes: s.visitedBiomes, moments: s.moments } : undefined);
-  sampleBiomeWeights(player.pos.x, player.pos.z, curBiomeWeights);
-  updateBiomeAtmosphere(curBiomeWeights, 1, true);
-  gameMap.explore(player.pos.x, player.pos.z);
+  return saveStore.hydrateWorld(getSaveWorldPorts());
 }
 
 function save() {
-  const data: SaveData = {
-    discovered: towers.filter((t) => t.discovered).map((t) => t.index),
-    activated: towers.filter((t) => t.activated).map((t) => t.index),
-    pos: [player.pos.x, player.pos.y, player.pos.z],
-    orbs: orbs.collected.flatMap((c, i) => (c ? [i] : [])),
-    courses: courses.filter((c) => c.done || c.everDone).map((c) => c.id),
-    discoveredCourses: courses.filter((c) => c.discovered).map((c) => c.id),
-    tips: [...tipsShown],
-    explored: gameMap.serializeTrail(),
-    visitedBiomes: [...visitedBiomes],
-    wonders: wonders.filter((w) => w.discovered).map((w) => w.def.id),
-    moments: [...capturedMoments],
-    pins: [...gameMap.getPins()],
-  };
-  localStorage.setItem(SAVE_KEY, JSON.stringify(data));
+  saveStore.saveWorld(getSaveWorldPorts());
 }
 
 // ------------------------------------------------------------ Compass (Wordless Geometric)
-const compassItems: { el: HTMLElement; bearing: () => number; alpha: () => number }[] = [];
-const towerCompassEls: HTMLElement[] = [];
-
-// Cardinal markers: coral North triangle, tall E/W ticks, diamond South
-for (let i = 0; i < 4; i++) {
-  const el = document.createElement('span');
-  el.className = i === 0 ? 'c-north' : i === 2 ? 'c-south' : 'c-cardinal';
-  compassStrip.appendChild(el);
-  compassItems.push({ el, bearing: () => (i * Math.PI) / 2, alpha: () => 1 });
-}
-for (let i = 0; i < 8; i++) {
-  if (i % 2 === 0) continue;
-  const el = document.createElement('span');
-  el.className = 'c-tick';
-  compassStrip.appendChild(el);
-  compassItems.push({ el, bearing: () => (i * Math.PI) / 4, alpha: () => 1 });
-}
-towers.forEach((t) => {
-  const el = document.createElement('span');
-  el.className = 'c-tower';
-  compassStrip.appendChild(el);
-  towerCompassEls.push(el);
-  compassItems.push({
-    el,
-    bearing: () => Math.atan2(t.def.x - player.pos.x, -(t.def.z - player.pos.z)),
-    alpha: () => {
-      el.classList.toggle('active', t.activated);
-      if (!t.discovered) return 0;
-      if (!t.activated) return 1;
-      const d = Math.hypot(t.def.x - player.pos.x, t.def.z - player.pos.z);
-      return smoothstep(200, 90, d) * 0.55;
-    },
-  });
+const compass = new CompassHud(hud.compassStrip, {
+  shrines: towers,
+  trials: courses,
+  getPins: () => gameMap.getPins(),
+  maxPins: GameMap.MAX_PINS,
 });
-// Unfinished wind trials appear on the compass only after approaching their summit starting cue
-courses.forEach((c) => {
-  const el = document.createElement('span');
-  el.className = 'c-trial';
-  compassStrip.appendChild(el);
-  compassItems.push({
-    el,
-    bearing: () => Math.atan2(c.anchor.x - player.pos.x, -(c.anchor.z - player.pos.z)),
-    alpha: () => {
-      if (c.done || c.everDone || !c.discovered) return 0;
-      const d = Math.hypot(c.anchor.x - player.pos.x, c.anchor.z - player.pos.z);
-      return smoothstep(260, 120, d) * 0.9;
-    },
-  });
-});
-// Player-placed Origami Map Pins project as vermilion chevron ticks on the wordless compass
-for (let i = 0; i < GameMap.MAX_PINS; i++) {
-  const el = document.createElement('span');
-  el.className = 'c-pin';
-  compassStrip.appendChild(el);
-  compassItems.push({
-    el,
-    bearing: () => {
-      const p = gameMap.getPins()[i];
-      return p ? Math.atan2(p.x - player.pos.x, -(p.z - player.pos.z)) : 0;
-    },
-    alpha: () => {
-      const p = gameMap.getPins()[i];
-      if (!p) return 0;
-      const d = Math.hypot(p.x - player.pos.x, p.z - player.pos.z);
-      return d < 6 ? 0.25 : 0.96;
-    },
-  });
-}
-const wrap = (a: number) => Math.atan2(Math.sin(a), Math.cos(a));
 function updateCompass() {
-  const heading = -cameraRig.yaw;
-  const span = Math.PI * 0.55;
-  for (const it of compassItems) {
-    const rel = wrap(it.bearing() - heading);
-    const baseAlpha = it.alpha();
-    const show = baseAlpha > 0.01 && Math.abs(rel) < span;
-    it.el.style.opacity = show ? String(baseAlpha * (1 - Math.pow(Math.abs(rel) / span, 3))) : '0';
-    it.el.style.left = `${50 + (rel / span) * 50}%`;
-  }
-}
-
-// ------------------------------------------------------------ Stamina wheel
-const headPos = new THREE.Vector3();
-let staminaShowT = 0;
-function updateStamina(dt: number) {
-  if (staminaForceT > 0) staminaForceT = Math.max(0, staminaForceT - dt);
-  if (staminaUpgradeT > 0) {
-    staminaUpgradeT = Math.max(0, staminaUpgradeT - dt);
-    if (staminaUpgradeT === 0) staminaEl.classList.remove('upgraded');
-  }
-  const full = player.stamina >= player.staminaMax - 0.01 && !player.exhausted;
-  const busy = player.climbing || player.gliding || player.sprinting;
-  staminaShowT = full && !busy ? Math.max(0, staminaShowT - dt) : 1.0;
-  const visible = (state === 'play' || state === 'cinematic') && (staminaShowT > 0 || staminaForceT > 0);
-  staminaEl.classList.toggle('show', visible);
-  exhaustVignette.classList.toggle('show', state === 'play' && player.exhausted);
-  if (!visible) return;
-  headPos.set(player.pos.x, player.pos.y + 1.6, player.pos.z);
-  const s = toScreen(headPos);
-  const r = 15 + Math.min(14, (player.staminaMax - 100) * 0.07);
-  const C = 2 * Math.PI * r;
-  const size = (r + 6) * 2;
-  staminaEl.style.width = staminaEl.style.height = `${size}px`;
-  staminaEl.style.transform = `translate(${s.x + 46}px, ${s.y - size / 2 - 6}px)`;
-  for (const c of [staminaFg, staminaBg]) {
-    c.setAttribute('r', String(r));
-    c.setAttribute('cx', String(size / 2));
-    c.setAttribute('cy', String(size / 2));
-  }
-  const f = player.stamina / player.staminaMax;
-  staminaFg.style.strokeDasharray = `${C * f} ${C}`;
-  staminaEl.classList.toggle('low', f < 0.3 && !player.exhausted);
-  staminaEl.classList.toggle('exhausted', player.exhausted);
+  compass.update(player.pos.x, player.pos.z, cameraRig.yaw);
 }
 
 // ------------------------------------------------------------ Map overlay
-let mapHideTimer = 0;
 function playerMapPose() {
   return {
     x: player.pos.x,
@@ -972,61 +428,113 @@ function playerMapPose() {
   };
 }
 
-function syncMapControls() {
-  const tv = gameMap.getTargetView();
-  btnMapZoomIn.disabled = tv.zoom >= GameMap.MAX_ZOOM - 0.05;
-  btnMapZoomOut.disabled = tv.zoom <= GameMap.MIN_ZOOM + 0.05;
-  btnMapLocate.classList.toggle('active', gameMap.isZoomed());
-}
+const mapController = new MapController({
+  map: {
+    minZoom: GameMap.MIN_ZOOM,
+    maxZoom: GameMap.MAX_ZOOM,
+    regionalZoom: GameMap.REGIONAL_ZOOM,
+    getView: () => gameMap.getView(),
+    getTargetView: () => gameMap.getTargetView(),
+    isZoomed: () => gameMap.isZoomed(),
+    resetView: (immediate) => gameMap.resetView(immediate),
+    zoomStepIn: (x, z) => gameMap.zoomStepIn(x, z),
+    zoomStepOut: () => gameMap.zoomStepOut(),
+    toggleLocate: (x, z) => gameMap.toggleLocate(x, z),
+    panByCanvasDelta: (dx, dy) => gameMap.panByCanvasDelta(mapCanvas, dx, dy),
+    zoomAroundClientPoint: (cx, cy, nextZoom, immediate) =>
+      gameMap.zoomAroundClientPoint(mapCanvas, cx, cy, nextZoom, immediate),
+    togglePinAtClient: (cx, cy) => gameMap.togglePinAtClient(mapCanvas, cx, cy),
+    advance: (dt) => gameMap.advance(dt),
+    finishReveals: () => gameMap.finishReveals(),
+    stepView: (dt) => gameMap.stepView(dt),
+  },
+  ui: {
+    setControlsState: (zoomInDisabled, zoomOutDisabled, locateActive) => {
+      btnMapZoomIn.disabled = zoomInDisabled;
+      btnMapZoomOut.disabled = zoomOutDisabled;
+      btnMapLocate.classList.toggle('active', locateActive);
+    },
+    setStats: (s) => {
+      $('ms-tower').textContent = `${s.towersActivated}/${s.towersTotal}`;
+      $('ms-orb').textContent = `${s.orbsCollected}/${s.orbsTotal}`;
+      $('ms-wonder').textContent = `${s.wondersDiscovered}/${s.wondersTotal}`;
+      $('ms-moment').textContent = `${s.momentsCaptured}/${s.momentsTotal}`;
+      $('ms-trial').textContent = `${s.trialsCompleted}/${s.trialsTotal}`;
+    },
+    setPanning: (active) => { mapCanvas.classList.toggle('panning', active); },
+    showOverlay: () => {
+      mapOverlay.hidden = false;
+      void mapOverlay.offsetWidth;
+      mapOverlay.classList.add('open');
+    },
+    startCloseOverlay: () => { mapOverlay.classList.remove('open'); },
+    hideOverlay: () => { mapOverlay.hidden = true; },
+  },
+  callbacks: {
+    isOpen: () => state === 'map',
+    getExplorerXZ: () => ({ x: player.pos.x, z: player.pos.z }),
+    getElapsed: () => elapsed,
+    getStats: () => ({
+      towersActivated: towers.filter((t) => t.activated).length,
+      towersTotal: towers.length,
+      orbsCollected: orbs.count,
+      orbsTotal: orbs.total,
+      wondersDiscovered: wonders.filter((x) => x.discovered).length,
+      wondersTotal: wonders.length,
+      momentsCaptured: capturedMoments.size,
+      momentsTotal: MOMENT_DEFS.length,
+      trialsCompleted: courses.filter((c) => c.done || c.everDone).length,
+      trialsTotal: courses.length,
+    }),
+    draw: (t) => gameMap.draw(mapCanvas, towers, t, visitedBiomes, wonders, playerMapPose()),
+    onOpen: () => {
+      state = 'map';
+      discovery.suspendFocus();
+      audio.playMap(true);
+    },
+    onClose: () => {
+      audio.playMap(false);
+      state = 'play';
+      cameraRig.resetFollowTargets();
+      hud.wake(4200);
+      if (towers.every((t) => t.activated) && !allDoneShown) {
+        allDoneShown = true;
+        audio.playAllDone();
+        hud.pingTowerPill();
+        const p = new THREE.Vector3(player.pos.x, player.pos.y + 1.8, player.pos.z);
+        sparkles.burst(p, 90, '#ffe27a', 12, 0.75, 2.2, 0.5);
+        sparkles.burst(p, 55, '#7ff0ff', 10, 0.65, 2.0, 0.2);
+      }
+    },
+    onPinToggled: (placed) => {
+      audio.unlock();
+      audio.playPinDrop(placed);
+      updateCompass();
+      save();
+    },
+  },
+});
 
-function updateMapStats() {
-  const n = towers.filter((t) => t.activated).length;
-  const w = wonders.filter((x) => x.discovered).length;
-  const m = capturedMoments.size;
-  const c = courses.filter((c) => c.done || c.everDone).length;
-  $('ms-tower').textContent = `${n}/${towers.length}`;
-  $('ms-orb').textContent = `${orbs.count}/${orbs.total}`;
-  $('ms-wonder').textContent = `${w}/${wonders.length}`;
-  $('ms-moment').textContent = `${m}/${MOMENT_DEFS.length}`;
-  $('ms-trial').textContent = `${c}/${courses.length}`;
-}
+bindMapDom(
+  mapController,
+  {
+    overlay: mapOverlay,
+    canvas: mapCanvas,
+    btnClose: $('btn-map-close'),
+    btnZoomIn: btnMapZoomIn,
+    btnZoomOut: btnMapZoomOut,
+    btnLocate: btnMapLocate,
+  },
+  (el, fn) => input.bindButton(el, fn),
+  () => state === 'map',
+);
 
 function openMap(animate = false) {
-  clearTimeout(mapHideTimer);
-  state = 'map';
-  mapAnimating = animate;
-  gameMap.resetView(true);
-  syncMapControls();
-  discovery.suspendFocus();
-  audio.playMap(true);
-  updateMapStats();
-  mapOverlay.hidden = false;
-  gameMap.draw(mapCanvas, towers, elapsed, visitedBiomes, wonders, playerMapPose());
-  void mapOverlay.offsetWidth;
-  mapOverlay.classList.add('open');
+  mapController.open(animate);
 }
 
 function closeMap() {
-  if (state !== 'map') return;
-  if (mapAnimating) {
-    gameMap.finishReveals();
-    mapAnimating = false;
-  }
-  audio.playMap(false);
-  mapOverlay.classList.remove('open');
-  clearTimeout(mapHideTimer);
-  mapHideTimer = window.setTimeout(() => { mapOverlay.hidden = true; }, 250);
-  state = 'play';
-  cameraRig.resetFollowTargets();
-  wakeHud(4200);
-  if (towers.every((t) => t.activated) && !allDoneShown) {
-    allDoneShown = true;
-    audio.playAllDone();
-    pingEl(towerPill, 'bump');
-    const p = new THREE.Vector3(player.pos.x, player.pos.y + 1.8, player.pos.z);
-    sparkles.burst(p, 90, '#ffe27a', 12, 0.75, 2.2, 0.5);
-    sparkles.burst(p, 55, '#7ff0ff', 10, 0.65, 2.0, 0.2);
-  }
+  mapController.close();
 }
 
 // ------------------------------------------------------------ Exploration & Discovery
@@ -1048,51 +556,45 @@ const discovery = new DiscoveryDirector({
       discoveryPtV.set(x, y, z);
       sparkles.burst(discoveryPtV, 32, '#ffc966', 6, 0.55, 1.2, 0.5);
       spawnPickupRipple(discoveryPtV, '#ffc966', 4.0);
-      const marker = towerCompassEls[shrineIndex];
-      if (marker) pingEl(marker, 'ping');
-      wakeHud(4200);
+      compass.pingShrine(shrineIndex);
+      hud.wake(4200);
       save();
     },
     onWonderDiscovered: (_wonderId, x, y, z) => {
       audio.playWonderDiscover();
-      triggerLetterbox(3900);
+      hud.triggerLetterbox(3900);
       discoveryPtV.set(x, y, z);
       sparkles.burst(discoveryPtV, 65, '#ffe27a', 11, 0.8, 1.8, 0.4);
       spawnPickupRipple(discoveryPtV, '#ff7d63', 5.2);
       const sc = toScreen(discoveryPtV);
       if (sc.ok) {
-        spawnFlyMotes(sc.x, sc.y, btnMap, '#ef6a52', {
+        hud.spawnFlyMotes(sc.x, sc.y, 'map', '#ef6a52', {
           count: 1,
           star: true,
           dur: 860,
-          onArrive: () => pingEl(btnMap, 'ping-red'),
+          onArrive: () => hud.pingMapButton('ping-red'),
         });
       } else {
-        pingEl(btnMap, 'ping-red');
+        hud.pingMapButton('ping-red');
       }
       save();
     },
     onMomentCaptured: (_momentId, x, y, z) => {
       audio.playMomentCapture();
-      momentFrameEl.classList.remove('flash');
-      void momentFrameEl.offsetWidth;
-      momentFrameEl.classList.add('flash');
+      hud.flashMoment();
       discoveryPtV.set(x, y, z);
       sparkles.burst(discoveryPtV, 55, '#ffe8a3', 8, 0.65, 1.8, -0.4);
-      spawnFlyMotes(window.innerWidth * 0.5, window.innerHeight * 0.44, btnMap, '#ffe27a', {
+      hud.spawnFlyMotes(window.innerWidth * 0.5, window.innerHeight * 0.44, 'map', '#ffe27a', {
         count: 3,
         star: true,
         dur: 820,
-        onArrive: () => pingEl(btnMap, 'ping-gold'),
+        onArrive: () => hud.pingMapButton('ping-gold'),
       });
       save();
     },
-    setPoiVisual: (focus, color) => {
-      if (color) poiFocusEl.style.setProperty('--poi-color', color);
-      poiFocusEl.style.setProperty('--poi', focus.toFixed(3));
-    },
+    setPoiVisual: (focus, color) => hud.setPoiVisual(focus, color),
     setMomentDwell: (progress, alignment) => {
-      momentFrameEl.style.setProperty('--dwell', progress.toFixed(3));
+      hud.setMomentDwell(progress);
       audio.updateMomentDwell(progress, alignment);
     },
     spawnSparkle: (x, y, z, vx, vy, vz, color, size, life, gravity, drag) => {
@@ -1135,12 +637,6 @@ function faceShrine(t: Tower) {
   player.syncModel(0, world.ground(player.pos.x, player.pos.z, player.pos.y));
 }
 
-function setInteractIcon(mode: 'resonate' | 'vista' | 'return') {
-  iconResonate.hidden = mode !== 'resonate';
-  iconVista.hidden = mode !== 'vista';
-  iconReturn.hidden = mode !== 'return';
-}
-
 function activate(t: Tower) {
   faceShrine(t);
   t.discovered = true;
@@ -1155,10 +651,10 @@ function activate(t: Tower) {
   player.stamina = player.staminaMax;
   player.exhausted = false;
   updateCounter();
-  wakeHud(6000);
-  pingEl(towerPill, 'bump');
+  hud.wake(6000);
+  hud.pingTowerPill();
   save();
-  btnInteract.hidden = true;
+  hud.setInteractButton(false);
   sparkles.burst(new THREE.Vector3(t.def.x, t.base + 3.6, t.def.z), 85, '#7ff0ff', 12, 0.8, 1.9, 2);
   cameraRig.startShrineCinematic(u ?? null);
   state = 'cinematic';
@@ -1170,9 +666,7 @@ function startVista(t: Tower) {
   audio.playVista();
   state = 'vista';
   cameraRig.enterVista();
-  setInteractIcon('return');
-  btnInteract.classList.add('revisit');
-  btnInteract.hidden = false;
+  hud.setInteractButton(true, 'return', true);
 }
 
 function exitVista() {
@@ -1202,7 +696,7 @@ player.events = {
       tipsShown.add('glide');
       save();
     }
-    actionCueEl.classList.remove('show');
+    hud.hideActionCue();
   },
   glideClose: () => audio.playGlideClose(),
   climbStart: () => {
@@ -1215,7 +709,7 @@ player.events = {
   },
   recovered: () => {
     audio.playRecovered();
-    staminaForceT = 0.85;
+    hud.forceShowStamina(0.85);
     sparkles.burst(new THREE.Vector3(player.pos.x, player.pos.y + 1.4, player.pos.z), 18, '#8dff9a', 4.5, 0.4, 0.8, 0.2);
   },
   sonicSnap: (isSweet) => {
@@ -1271,32 +765,32 @@ function onOrbs(got: number[]) {
     sparkles.burst(p, 10, '#ffffff', 3, 0.4, 0.7, 0);
     spawnPickupRipple(p, '#ffe27a', 2.8 + Math.min(2.2, orbCombo * 0.45));
 
-    wakeHud(5000);
+    hud.wake(5000);
     const n = orbs.count;
     const upgraded = n % 5 === 0;
     const sc = toScreen(p);
     if (sc.ok) {
-      spawnFlyMotes(sc.x, sc.y, orbPill, '#ffe27a', {
+      hud.spawnFlyMotes(sc.x, sc.y, 'orb', '#ffe27a', {
         count: Math.min(4, 1 + Math.floor(orbCombo / 2)),
         dur: 540,
-        onArrive: () => pingEl(orbPill, upgraded ? 'upgraded' : 'bump'),
+        onArrive: () => hud.pingOrbPill(upgraded),
       });
     } else {
-      pingEl(orbPill, upgraded ? 'upgraded' : 'bump');
+      hud.pingOrbPill(upgraded);
     }
 
     updateCounter();
     if (upgraded) {
-      updateOrbRing(true);
+      hud.updateOrbRing(orbs.count, true);
       player.staminaMax = staminaMaxFor();
       player.stamina = player.staminaMax;
       player.exhausted = false;
       window.setTimeout(() => {
         audio.playUpgrade();
-        triggerStaminaUpgradeVisual(true);
+        hud.triggerStaminaUpgrade(true);
         sparkles.burst(new THREE.Vector3(player.pos.x, player.pos.y + 1.3, player.pos.z), 54, '#8dff9a', 9, 0.6, 1.4, 1);
       }, 260);
-      window.setTimeout(() => updateOrbRing(false), 1200);
+      window.setTimeout(() => hud.updateOrbRing(orbs.count, false), 1200);
     } else if (d.kind === 'peak') {
       // Summit orb: soft vista camera breath + downhill breeze ribbons inviting a glide
       cameraRig.triggerVistaBreath();
@@ -1325,8 +819,6 @@ function onOrbs(got: number[]) {
 
 // ------------------------------------------------------------ Wind Trials
 let activeCourse: RingCourse | null = null;
-let trialDotCourseId = -1;
-let trialTickAcc = 0;
 
 /** Shoots a luminous wind stream from the ring just passed toward the next ring. */
 function spawnRingGuideTrail(from: THREE.Vector3, to: THREE.Vector3) {
@@ -1366,7 +858,7 @@ function onCourse(c: RingCourse, ev: CourseEvent) {
     save();
   } else if (ev.type === 'start' || ev.type === 'pass') {
     activeCourse = c;
-    trialTickAcc = 0;
+    hud.resetTrialTick();
     audio.playRing(ev.index - 1);
     const passed = c.rings[ev.index - 1];
     const boosted = player.applyRingBoost(player.diving);
@@ -1406,7 +898,7 @@ function onCourse(c: RingCourse, ev: CourseEvent) {
       );
     }
     if (!orbs.collected[c.rewardOrb]) orbs.reveal(c.rewardOrb);
-    wakeHud(5000);
+    hud.wake(5000);
     save();
   }
 }
@@ -1421,48 +913,13 @@ function tickReplayableCourses() {
   }
 }
 
-function updateTrialHud(dt: number) {
-  const c = activeCourse;
-  const show = !!c && state === 'play';
-  trialEl.classList.toggle('show', show);
-  if (!c) return;
-  if (trialDotCourseId !== c.id || trialDotsEl.childElementCount !== c.rings.length) {
-    trialDotCourseId = c.id;
-    trialDotsEl.innerHTML = '';
-    for (let i = 0; i < c.rings.length; i++) {
-      const dot = document.createElement('span');
-      dot.className = 't-dot';
-      trialDotsEl.appendChild(dot);
-    }
-  }
-  const dots = trialDotsEl.children;
-  for (let i = 0; i < dots.length; i++) {
-    dots[i].classList.toggle('done', i < c.next);
-    dots[i].classList.toggle('next', i === c.next);
-  }
-  trialCount.textContent = `${c.next} / ${c.rings.length}`;
-  trialBar.style.transform = `scaleX(${Math.max(0, c.timer / RingCourse.WINDOW)})`;
-  const urgent = c.timer < 2.2 && c.timer > 0;
-  trialEl.classList.toggle('urgent', urgent);
-  if (show && urgent) {
-    trialTickAcc += dt;
-    const interval = c.timer < 1.1 ? 0.34 : 0.52;
-    if (trialTickAcc >= interval) {
-      trialTickAcc = 0;
-      audio.playTrialTick(c.timer < 1.1);
-    }
-  } else {
-    trialTickAcc = 0;
-  }
-}
-
 function checkEverything() {
   if (everythingShown) return;
   if (orbs.count === orbs.total && courses.every((c) => c.done || c.everDone) && towers.every((t) => t.activated)) {
     everythingShown = true;
     window.setTimeout(() => {
       audio.playAllDone();
-      wakeHud(7000);
+      hud.wake(7000);
       const p = new THREE.Vector3(player.pos.x, player.pos.y + 2, player.pos.z);
       sparkles.burst(p, 120, '#ffe27a', 14, 0.85, 2.4, 0.4);
       sparkles.burst(p, 70, '#7ff0ff', 11, 0.7, 2.2, -0.2);
@@ -1583,32 +1040,23 @@ function updatePlayerFx(dt: number) {
     inUpdraft = false;
   }
 
-  // Morph touch jump / sprint buttons contextually so actions are self-evident
-  const canOpenGlide = player.mode === 'air' && !player.stalled && player.airHeight > 2.0 && !player.exhausted && state === 'play';
-  const isClimb = player.climbing && state === 'play';
-  const isGlide = player.gliding && state === 'play';
-  iconJump.hidden = canOpenGlide || isClimb;
-  iconGlide.hidden = !canOpenGlide;
-  iconLeap.hidden = !isClimb;
-  btnJump.classList.toggle('glide-ready', canOpenGlide && player.airHeight > 5.0 && player.vel.y < -2);
-
-  iconSprint.hidden = isGlide;
-  iconDive.hidden = !isGlide;
-
-  // Wordless floating action silhouette cue (first-time high fall or standing in updraft on foot)
-  const fallingHigh = player.mode === 'air' && player.airHeight > 6 && player.vel.y < -3 && state === 'play';
-  const showGlideCue = fallingHigh && !tipsShown.has('glide');
-  const showUpdraftCue = !showGlideCue && inUpdraft && !player.gliding && !tipsShown.has('updraft') && state === 'play';
-  if (showGlideCue && !glideCuePlayed) {
-    glideCuePlayed = true;
-    audio.playGlideCue();
-  }
-  if (!fallingHigh) glideCuePlayed = false;
-
-  cueGlideSvg.hidden = !showGlideCue;
-  cueUpdraftSvg.hidden = !showUpdraftCue;
-  actionCueEl.classList.toggle('updraft', showUpdraftCue);
-  actionCueEl.classList.toggle('show', showGlideCue || showUpdraftCue);
+  // Morph touch jump / sprint buttons contextually and surface first-time wordless action silhouettes
+  hud.updateActionControls(
+    {
+      playing: state === 'play',
+      mode: player.mode,
+      stalled: player.stalled,
+      airHeight: player.airHeight,
+      velY: player.vel.y,
+      exhausted: player.exhausted,
+      climbing: player.climbing,
+      gliding: player.gliding,
+      inUpdraft,
+      glideTipShown: tipsShown.has('glide'),
+      updraftTipShown: tipsShown.has('updraft'),
+    },
+    () => audio.playGlideCue(),
+  );
 }
 
 // ------------------------------------------------------------ Camera
@@ -1621,11 +1069,11 @@ const cameraRig = new CameraRig({
     setFov: (fov) => { camera.fov = fov; camera.updateProjectionMatrix(); },
   },
   effects: {
-    setSpeedlines: (opacity) => { speedlines.style.opacity = String(opacity); },
-    onFirstLook: () => dismissOnboardHint(),
+    setSpeedlines: (opacity) => hud.setSpeedlines(opacity),
+    onFirstLook: () => hud.dismissOnboardHint(),
     onCinematicUpgrade: () => {
       audio.playUpgrade();
-      triggerStaminaUpgradeVisual(false);
+      hud.triggerStaminaUpgrade(false);
       sparkles.burst(new THREE.Vector3(player.pos.x, player.pos.y + 1.4, player.pos.z), 46, '#8dff9a', 7.5, 0.55, 1.4, 0.5);
     },
     onCinematicUpdraft: (u) => {
@@ -1778,12 +1226,11 @@ function frame() {
           audio.playShrineProximity();
         }
         lastNearShrineIdx = nearTower.index;
-        setInteractIcon(nearTower.activated ? 'vista' : 'resonate');
-        btnInteract.classList.toggle('revisit', nearTower.activated);
+        hud.setInteractButton(true, nearTower.activated ? 'vista' : 'resonate', nearTower.activated);
       } else {
         lastNearShrineIdx = -1;
+        hud.setInteractButton(false);
       }
-      btnInteract.hidden = !nearTower;
       if (input.action && nearTower) {
         if (!nearTower.activated) activate(nearTower);
         else startVista(nearTower);
@@ -1808,7 +1255,7 @@ function frame() {
       orbs.update(elapsed, dt, chest, false);
       for (const c of courses) c.update(elapsed, dt, FAR_POS);
       stepWorldResonance(dt, elapsed, false);
-      actionCueEl.classList.remove('show');
+      hud.hideActionCue();
       if (state === 'vista') {
         runSightlineDiscovery(dt);
         stepDiscoverySystems(dt);
@@ -1825,10 +1272,7 @@ function frame() {
         if (input.map) {
           closeMap();
         } else {
-          if (mapAnimating) mapAnimating = gameMap.advance(dt);
-          gameMap.stepView(dt);
-          syncMapControls();
-          gameMap.draw(mapCanvas, towers, elapsed, visitedBiomes, wonders, playerMapPose());
+          mapController.step(dt, elapsed);
         }
       } else {
         stepDiscoverySystems(dt);
@@ -1836,8 +1280,21 @@ function frame() {
     }
     stepCameraRig(dt);
     updateCompass();
-    updateStamina(dt);
-    updateTrialHud(dt);
+    hud.updateStamina(dt, state, player, () => toScreen(headPos.set(player.pos.x, player.pos.y + 1.6, player.pos.z)));
+    hud.updateTrial(
+      dt,
+      state === 'play',
+      activeCourse
+        ? {
+            id: activeCourse.id,
+            ringsCount: activeCourse.rings.length,
+            next: activeCourse.next,
+            timer: activeCourse.timer,
+            window: RingCourse.WINDOW,
+          }
+        : null,
+      (fast) => audio.playTrialTick(fast),
+    );
   }
 
   // Smooth regional atmosphere blending (clear meadow baseline on title overview)
@@ -1925,41 +1382,16 @@ const ultraQuality = new UltraQualityPipeline({
   getBiomeWeights: () => (state === 'title' ? titleBiomeWeights : curBiomeWeights),
 });
 
-function syncQualityUI(animate = false) {
-  const isUltra = ultraQuality.isUltra();
-  btnQuality.classList.toggle('ultra-on', isUltra);
-  btnQuality.setAttribute('aria-pressed', isUltra ? 'true' : 'false');
-  iconQualityStd.toggleAttribute('hidden', isUltra);
-  iconQualityUltra.toggleAttribute('hidden', !isUltra);
-  if (animate) {
-    btnQuality.classList.remove('spin');
-    void btnQuality.offsetWidth;
-    btnQuality.classList.add('spin');
-  }
-}
-
 function setQualityMode(mode: QualityMode, persist = true, animate = false) {
   ultraQuality.setMode(mode);
-  if (persist) {
-    try { localStorage.setItem(QUALITY_KEY, mode); } catch { /* ignore storage restrictions */ }
-  }
-  syncQualityUI(animate);
+  if (persist) saveStore.setQuality(mode);
+  hud.syncQuality(ultraQuality.isUltra(), animate);
   resize();
 }
 
 function toggleQualityMode() {
   const next: QualityMode = ultraQuality.isUltra() ? 'standard' : 'ultra';
   setQualityMode(next, true, true);
-}
-
-function resolveInitialQuality(): QualityMode {
-  const qParam = new URLSearchParams(window.location.search).get('quality');
-  if (qParam === 'ultra' || qParam === 'standard') return qParam;
-  try {
-    return localStorage.getItem(QUALITY_KEY) === 'ultra' ? 'ultra' : 'standard';
-  } catch {
-    return 'standard';
-  }
 }
 
 function resize() {
@@ -1979,10 +1411,10 @@ function resize() {
   ultraQuality.resize(w, h, pr, fovBase);
 }
 window.addEventListener('resize', resize);
-setQualityMode(resolveInitialQuality(), false, false);
+setQualityMode(saveStore.resolveQuality(window.location.search), false, false);
 
 // ------------------------------------------------------------ Title
-const existingSave = loadSave();
+const existingSave = saveStore.load();
 const btnReset = $('btn-reset');
 const resetIdleIcon = btnReset.querySelector('.icon-reset-idle') as HTMLElement;
 const resetConfirmIcon = btnReset.querySelector('.icon-reset-confirm') as HTMLElement;
@@ -2001,9 +1433,8 @@ if (existingSave) {
 }
 
 function startGame() {
-  const hadSave = !!loadSave();
   audio.unlock();
-  applySave();
+  const hadSave = Boolean(applySave());
   updateCounter();
 
   // Capture title orbit camera for a smooth swoop down behind the player
@@ -2011,19 +1442,10 @@ function startGame() {
 
   titleScreen.classList.add('leaving');
   window.setTimeout(() => { titleScreen.hidden = true; }, 650);
-  hud.hidden = false;
+  hud.show();
   state = 'play';
-  wakeHud(5000);
-
-  if (!hadSave) {
-    onboardShowTimer = window.setTimeout(() => {
-      if (state === 'play' && !onboardHint.classList.contains('gone')) {
-        onboardHint.classList.add('show');
-      }
-    }, 900);
-  } else {
-    onboardHint.classList.add('gone');
-  }
+  hud.wake(5000);
+  hud.scheduleOnboardHint(hadSave);
 }
 
 $('btn-start').addEventListener('click', startGame);
@@ -2048,7 +1470,7 @@ btnReset.addEventListener('click', () => {
     return;
   }
   disarmReset();
-  localStorage.removeItem(SAVE_KEY);
+  saveStore.clear();
   allDoneShown = false;
   everythingShown = false;
   startGame();
@@ -2144,9 +1566,7 @@ if (import.meta.env.DEV) {
           stepCameraRig(dt);
           updateCompass();
         } else if (state === 'map') {
-          gameMap.stepView(dt);
-          syncMapControls();
-          gameMap.draw(mapCanvas, towers, elapsed, visitedBiomes, wonders, playerMapPose());
+          mapController.step(dt, elapsed);
         }
       }
     },

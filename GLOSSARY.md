@@ -66,4 +66,15 @@ _Avoid_: Lookout mode, overview camera
 The opening transition sweeping the camera from the island title orbit down behind the explorer; gameplay discoveries and near-field triggers remain suppressed until the swoop completes.
 _Avoid_: Boot pan, title tween
 
+### Cartography
+
+**Parchment Map**:
+The fog-blanketed topographic island map cleared progressively by explorer footsteps and **Shrine** activations, supporting regional zoom, panning, and **Origami Pin** placement.
+_Avoid_: Minimap, fog overlay
+
+**Origami Pin**:
+A player-placed vermilion triangular waypoint on the **Parchment Map** (FIFO-capped at three) that forms survey triangles on the map and projects onto the wordless compass strip.
+_Avoid_: Marker, beacon, waypoint
+
+
 

@@ -445,6 +445,7 @@ export class GameMap {
 
   reset() {
     this.reveals = [];
+    this.pins.length = 0;
     this.trailGrid.fill(0);
     this.trailCanvas.getContext('2d')!.clearRect(0, 0, FOG_RES, FOG_RES);
     this.trailCache = '';
@@ -558,6 +559,35 @@ export class GameMap {
 
   focusOn(wx: number, wz: number, zoom = GameMap.REGIONAL_ZOOM, immediate = false) {
     this.setView(zoom, wx, wz, immediate);
+  }
+
+  /** Steps regional zoom in, centering on explorer when zooming in from full-island view. */
+  zoomStepIn(focusX: number, focusZ: number) {
+    if (!this.isZoomed()) {
+      this.focusOn(focusX, focusZ, GameMap.REGIONAL_ZOOM);
+    } else {
+      this.setView(Math.min(GameMap.MAX_ZOOM, this.targetZoom * 1.45), this.targetCenterX, this.targetCenterZ);
+    }
+  }
+
+  /** Steps regional zoom out, snapping back to full-island view once at or below 2.0x. */
+  zoomStepOut() {
+    if (this.targetZoom <= 2.0) {
+      this.resetView(false);
+    } else {
+      this.setView(this.targetZoom / 1.45, this.targetCenterX, this.targetCenterZ);
+    }
+  }
+
+  /** Toggles between explorer-centered regional zoom and full-island overview. */
+  toggleLocate(focusX: number, focusZ: number) {
+    if (!this.isZoomed()) {
+      this.focusOn(focusX, focusZ, GameMap.REGIONAL_ZOOM);
+    } else if (Math.hypot(this.targetCenterX - focusX, this.targetCenterZ - focusZ) < 12) {
+      this.resetView(false);
+    } else {
+      this.focusOn(focusX, focusZ, this.targetZoom);
+    }
   }
 
   canvasToWorld(canvas: HTMLCanvasElement, clientX: number, clientY: number, useTarget = false): [number, number] {
