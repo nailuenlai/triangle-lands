@@ -5,14 +5,7 @@ import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPa
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import './style.css';
 import { WATER_LEVEL, smoothstep } from './terrain';
-import {
-  createIslandTerrain,
-  RESONANCE_CHORDS,
-  RESONANCE_TRIANGLES,
-  TOWER_NOTES,
-  pointInTriangle,
-  pointToSegment2D,
-} from './world-layout';
+import { createIslandTerrain } from './world-layout';
 import {
   createSky, createTerrainMesh, createWater, createVegetation, createClouds,
   createAurora, createKarstCloudSea, BirdFlocks,
@@ -29,13 +22,16 @@ import { Input } from './input';
 import { GameMap, type MapPin } from './map';
 import { NatureAudio } from './audio';
 import { Particles, AmbientMotes } from './fx';
-import { createWilds, RingCourse, type Updraft, type CourseEvent, type OrbsPlayerContext } from './collectibles';
+import { createWilds, RingCourse, type CourseEvent, type OrbsPlayerContext } from './collectibles';
 import { updateCelTime, updateDayNight, updateBiomeAtmosphere, celUniforms, DAY_PRESETS } from './cel';
 import { BIOMES, BIOME_COUNT, sampleBiomeWeights, sampleDominantBiome } from './biomes';
-import { WONDER_DEFS, MOMENT_DEFS, Wonder, computeSpireShadowTip, type WonderPlayerContext } from './landmarks';
+import { WONDER_DEFS, Wonder } from './landmarks';
 import { EchoButterfly, EchoForge } from './echo-flight';
+import { WorldResonance } from './world-resonance';
+import { DiscoveryDirector, MOMENT_DEFS } from './discovery';
+import { CameraRig } from './camera-rig';
 import { UltraQualityPipeline, type QualityMode } from './ultra-quality';
-import type { DevGame, GameState, PoiFocusKind } from './dev-harness';
+import type { DevGame, GameState } from './dev-harness';
 
 // ------------------------------------------------------------ DOM
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -321,12 +317,38 @@ courses.forEach((c) => scene.add(c.group));
 const echoButterfly = new EchoButterfly(terrain);
 const echoForge = new EchoForge(terrain);
 scene.add(echoButterfly.group, echoForge.group);
-const wonderRewards = new Set<string>();
 
 const sparkles = new Particles(900, true);
 const dust = new Particles(400, false);
 const ambientMotes = new AmbientMotes(320);
 scene.add(sparkles.points, dust.points, ambientMotes.points);
+
+const FAR_POS = new THREE.Vector3(0, -9999, 0);
+const resonanceBurstV = new THREE.Vector3();
+const worldResonance = new WorldResonance<THREE.Vector3>({
+  terrain,
+  shrines: towers,
+  wonders,
+  updrafts,
+  birdFlocks,
+  echoButterfly,
+  echoForge,
+  farPos: FAR_POS,
+  effects: {
+    playTriangleTriad: (notes, subtle) => audio.playTriangleTriad([...notes], subtle),
+    playSlipstreamChime: (step) => audio.playSlipstreamChime(step),
+    playCourseDone: () => audio.playCourseDone(),
+    playCourseFail: () => audio.playCourseFail(),
+    playForgeGate: (gateIndex, reverse) => audio.playForgeGate(gateIndex, reverse),
+    playWonderGust: (bright) => audio.playWonderGust(bright),
+    playShyStartle: () => audio.playShyStartle(),
+    playWonderNote: (noteStep, biomeIndex, completed) => audio.playWonderNote(noteStep, biomeIndex, completed),
+    burst: (x, y, z, count, color, speed, size, life, gravity) => {
+      sparkles.burst(resonanceBurstV.set(x, y, z), count, color, speed, size, life, gravity);
+    },
+  },
+});
+const wonderRewards = worldResonance.wonderRewards;
 
 const player = new Player();
 scene.add(player.model, player.shadow);
@@ -372,33 +394,13 @@ const world: WorldQuery = {
     }
   },
   updraft(x, y, z) {
-    let s = 0;
-    for (const u of updrafts) s = Math.max(s, u.strength(x, y, z));
-    for (const w of wonders) s = Math.max(s, w.sampleThermal(x, y, z));
-    return s;
+    return worldResonance.sampleUpdraft(x, y, z);
   },
   surface(x, z, fx, fz, out) {
     return terrain.surfaceProfile(x, z, fx, fz, out);
   },
   tailwind(x, y, z, out) {
-    const h = terrain.height(x, z);
-    const agl = y - Math.max(h, WATER_LEVEL);
-    if (agl < 4.5 || agl > 95) return 0;
-    let best = 0;
-    for (const chord of RESONANCE_CHORDS) {
-      const ta = towers[chord.a];
-      const tb = towers[chord.b];
-      if (!ta?.activated || !tb?.activated) continue;
-      const seg = pointToSegment2D(x, z, ta.def.x, ta.def.z, tb.def.x, tb.def.z);
-      if (seg.dist > 22) continue;
-      const gilded = !!chord.wonderId && wonders.some((w) => w.def.id === chord.wonderId && w.discovered);
-      const s = smoothstep(22, 5, seg.dist) * (gilded ? 1.45 : 1.0);
-      if (s > best) {
-        best = s;
-        out.set(seg.dirX, seg.dirZ);
-      }
-    }
-    return best;
+    return worldResonance.sampleTailwind(x, y, z, out);
   },
 };
 
@@ -607,54 +609,14 @@ document.body.classList.toggle('touch', isTouch);
 
 // ------------------------------------------------------------ State
 let state: GameState = 'title';
-let camYaw = Math.PI;
-let camPitch = 0.32;
-let camDist = 10;
-let camDistTarget = 10;
-let camLift = 0;
-let camLiftTarget = 0;
-let baseFov = 62;
-let fovKick = 0;
-let shake = 0;
-let lookIdle = 0;
-const camTarget = new THREE.Vector3();
-const camLook = new THREE.Vector3();
 let nearTower: Tower | null = null;
 let lastNearShrineIdx = -1;
-let cine: {
-  tower: Tower;
-  updraft: Updraft | undefined;
-  t: number;
-  upgradePlayed: boolean;
-  updraftPlayed: boolean;
-} | null = null;
-let introSwoop: {
-  fromPos: THREE.Vector3;
-  fromLook: THREE.Vector3;
-  t: number;
-  dur: number;
-} | null = null;
-let vistaBreath = 0; // brief horizon swell when grabbing a mountain-peak orb
-let momentFocus = 0; // 0..1 gentle camera focus while dwelling in a Temporal Moment
-let poiFocus = 0; // 0..1 one-time camera zoom, gaze focus & framing pulse on first-sight Wonder discovery
-let poiKind: PoiFocusKind = 'none';
-const poiFocusPos = new THREE.Vector3();
-let poiFocusHasPos = false;
-let poiPulse: { pos: THREE.Vector3; t: number; dur: number; color: string; kind: 'wonder' } | null = null;
-let poiSparkleAcc = 0;
 let mapAnimating = false;
 let elapsed = 0;
 let allDoneShown = false;
 let everythingShown = false;
 const tipsShown = new Set<string>();
-const visitedBiomes = new Set<number>();
-const capturedMoments = new Set<string>();
-const momentDwell = new Map<string, number>();
 const curBiomeWeights = new Float32Array(BIOME_COUNT);
-let currentBiome = 0;
-let pendingBiome = 0;
-let pendingBiomeT = 0;
-const regionLastShown = new Map<number, number>();
 let hudQuietTimer = 0;
 let letterboxTimer = 0;
 let onboardShowTimer = 0;
@@ -683,37 +645,6 @@ function triggerLetterbox(ms = 2400) {
   letterboxTimer = window.setTimeout(() => {
     letterboxEl.classList.remove('show');
   }, ms);
-}
-
-function updateRegionTracking(dt: number) {
-  const { index, weight } = sampleDominantBiome(player.pos.x, player.pos.z);
-  if (index === currentBiome) {
-    pendingBiome = currentBiome;
-    pendingBiomeT = 0;
-    return;
-  }
-  if (weight < 0.42) return;
-  if (index !== pendingBiome) {
-    pendingBiome = index;
-    pendingBiomeT = 0;
-  } else {
-    pendingBiomeT += dt;
-    if (pendingBiomeT >= 0.75) {
-      currentBiome = index;
-      pendingBiomeT = 0;
-      const isFirst = !visitedBiomes.has(index);
-      const lastT = regionLastShown.get(index) ?? -999;
-      if (isFirst) {
-        visitedBiomes.add(index);
-        regionLastShown.set(index, elapsed);
-        audio.playRegionEnter(index, true);
-        save();
-      } else if (elapsed - lastT > 28) {
-        regionLastShown.set(index, elapsed);
-        audio.playRegionEnter(index, false);
-      }
-    }
-  }
 }
 
 const projV = new THREE.Vector3();
@@ -846,12 +777,13 @@ function resetPlayer() {
   player.staminaMax = staminaMaxFor();
   player.place(START_POS.x, terrain.height(START_POS.x, START_POS.z), START_POS.z);
   player.facing = Math.PI;
-  camYaw = 0; // face north across the valley toward breadcrumb orb trail
+  cameraRig.reset(0); // face north across the valley toward breadcrumb orb trail
 }
 
 function applySave() {
   const s = loadSave();
   gameMap.reset();
+  worldResonance.reset();
   towers.forEach((t) => { t.discovered = false; t.setActivated(false); });
   wonders.forEach((w) => { w.discovered = false; });
   updrafts.forEach((u) => { if (u.towerIndex >= 0 || u.nexusTag) u.active = false; });
@@ -859,16 +791,6 @@ function applySave() {
   courses.forEach((c) => { c.discovered = false; c.setDone(false); });
   courseDoneAt.clear();
   tipsShown.clear();
-  visitedBiomes.clear();
-  capturedMoments.clear();
-  momentDwell.clear();
-  regionLastShown.clear();
-  poiPulse = null;
-  poiFocus = 0;
-  poiKind = 'none';
-  poiFocusHasPos = false;
-  poiSparkleAcc = 0;
-  poiFocusEl.style.setProperty('--poi', '0');
   if (s) {
     s.discovered.forEach((i) => towers[i] && (towers[i].discovered = true));
     s.activated.forEach((i) => {
@@ -884,15 +806,13 @@ function applySave() {
     (s.discoveredCourses ?? []).forEach((i) => { if (courses[i]) courses[i].discovered = true; });
     (s.courses ?? []).forEach((i) => courses[i]?.setDone(true));
     (s.tips ?? []).forEach((t) => tipsShown.add(t));
-    (s.visitedBiomes ?? []).forEach((b) => b >= 0 && b < BIOME_COUNT && visitedBiomes.add(b));
     (s.wonders ?? []).forEach((id) => {
       const w = wonders.find((x) => x.def.id === id);
       if (w) w.discovered = true;
     });
-    (s.moments ?? []).forEach((id) => capturedMoments.add(id));
     gameMap.loadTrail(s.explored);
     gameMap.setPins(s.pins ?? []);
-    syncResonanceNexuses(false);
+    worldResonance.syncNexuses(false);
   }
   resetPlayer();
   if (s?.pos) {
@@ -901,9 +821,7 @@ function applySave() {
     player.place(gx, gy, gz);
   }
   const startBio = sampleDominantBiome(player.pos.x, player.pos.z).index;
-  currentBiome = startBio;
-  pendingBiome = startBio;
-  visitedBiomes.add(startBio);
+  discovery.reset(startBio, s ? { visitedBiomes: s.visitedBiomes, moments: s.moments } : undefined);
   sampleBiomeWeights(player.pos.x, player.pos.z, curBiomeWeights);
   updateBiomeAtmosphere(curBiomeWeights, 1, true);
   gameMap.explore(player.pos.x, player.pos.z);
@@ -998,7 +916,7 @@ for (let i = 0; i < GameMap.MAX_PINS; i++) {
 }
 const wrap = (a: number) => Math.atan2(Math.sin(a), Math.cos(a));
 function updateCompass() {
-  const heading = -camYaw;
+  const heading = -cameraRig.yaw;
   const span = Math.PI * 0.55;
   for (const it of compassItems) {
     const rel = wrap(it.bearing() - heading);
@@ -1050,7 +968,7 @@ function playerMapPose() {
     x: player.pos.x,
     z: player.pos.z,
     facing: player.facing,
-    camYaw,
+    camYaw: cameraRig.yaw,
   };
 }
 
@@ -1079,9 +997,7 @@ function openMap(animate = false) {
   mapAnimating = animate;
   gameMap.resetView(true);
   syncMapControls();
-  audio.updateMomentDwell(0);
-  momentFrameEl.style.setProperty('--dwell', '0');
-  poiFocusEl.style.setProperty('--poi', '0');
+  discovery.suspendFocus();
   audio.playMap(true);
   updateMapStats();
   mapOverlay.hidden = false;
@@ -1101,8 +1017,7 @@ function closeMap() {
   clearTimeout(mapHideTimer);
   mapHideTimer = window.setTimeout(() => { mapOverlay.hidden = true; }, 250);
   state = 'play';
-  camDistTarget = 10;
-  camLiftTarget = 0;
+  cameraRig.resetFollowTargets();
   wakeHud(4200);
   if (towers.every((t) => t.activated) && !allDoneShown) {
     allDoneShown = true;
@@ -1114,339 +1029,102 @@ function closeMap() {
   }
 }
 
-// ------------------------------------------------------------ Proximity & Sight Discovery
-const ndc = new THREE.Vector3();
-const losPt = new THREE.Vector3();
+// ------------------------------------------------------------ Exploration & Discovery
+const ndcV = new THREE.Vector3();
 const lookDirV = new THREE.Vector3();
-function lineOfSight(from: THREE.Vector3, to: THREE.Vector3): boolean {
-  const steps = 44;
-  for (let i = 2; i < steps; i++) {
-    losPt.lerpVectors(from, to, i / steps);
-    if (terrain.height(losPt.x, losPt.z) > losPt.y) return false;
-  }
-  return true;
-}
-
-const WONDER_SHIMMER_COLORS: Record<string, string> = {
-  sakura: '#ffc4da',
-  arch: '#8ff5e8',
-  bones: '#ffe0a8',
-  gate: '#6beeff',
-  spirittree: '#6cffdd',
-  ice_spire: '#b6eeff',
-};
-
-let discoverTimer = 0;
-function checkDiscovery(dt: number) {
-  if (introSwoop) return;
-  discoverTimer -= dt;
-  if (discoverTimer > 0) return;
-  discoverTimer = 0.25;
-  const inViewAndVisible = (pt: THREE.Vector3): boolean => {
-    ndc.copy(pt).project(camera);
-    if (Math.abs(ndc.x) > 0.88 || Math.abs(ndc.y) > 0.88 || ndc.z <= 0 || ndc.z > 1) return false;
-    return lineOfSight(camera.position, pt);
-  };
-  for (const t of towers) {
-    if (t.discovered) continue;
-    const playerDist = Math.hypot(t.def.x - player.pos.x, t.def.z - player.pos.z);
-    if (playerDist > 210) continue;
-    const altarPt = new THREE.Vector3(t.def.x, t.base + 3.6, t.def.z);
-    const plumePt = new THREE.Vector3(t.def.x, t.base + 16.0, t.def.z);
-    const seenPt = inViewAndVisible(altarPt)
-      ? altarPt
-      : (!t.activated && inViewAndVisible(plumePt))
-        ? plumePt
-        : null;
-    if (!seenPt) continue;
-    t.discovered = true;
-    audio.playDiscover();
-    sparkles.burst(seenPt, 32, '#ffc966', 6, 0.55, 1.2, 0.5);
-    spawnPickupRipple(seenPt, '#ffc966', 4.0);
-    const marker = towerCompassEls[t.index];
-    if (marker) pingEl(marker, 'ping');
-    wakeHud(4200);
-    save();
-  }
-  // Six regional Wonders: simply seeing the landmark with an unobstructed view discovers it
-  for (const w of wonders) {
-    if (w.discovered) continue;
-    const dist = Math.hypot(w.def.x - player.pos.x, w.def.z - player.pos.z);
-    if (dist > w.def.sightDist) continue;
-    ndc.copy(w.sightPos).project(camera);
-    if (Math.abs(ndc.x) > 0.86 || Math.abs(ndc.y) > 0.86 || ndc.z <= 0 || ndc.z > 1) continue;
-    if (!lineOfSight(camera.position, w.sightPos)) continue;
-    w.discovered = true;
-    audio.playWonderDiscover();
-    triggerLetterbox(3900);
-    if (state === 'play') {
-      poiPulse = {
-        pos: w.sightPos.clone(),
-        t: 0,
-        dur: 4.0,
-        color: WONDER_SHIMMER_COLORS[w.def.id] ?? '#ffd685',
-        kind: 'wonder',
-      };
-    }
-    sparkles.burst(w.sightPos, 65, '#ffe27a', 11, 0.8, 1.8, 0.4);
-    spawnPickupRipple(w.sightPos, '#ff7d63', 5.2);
-    const sc = toScreen(w.sightPos);
-    if (sc.ok) {
-      spawnFlyMotes(sc.x, sc.y, btnMap, '#ef6a52', {
-        count: 1,
-        star: true,
-        dur: 860,
-        onArrive: () => pingEl(btnMap, 'ping-red'),
-      });
-    } else {
-      pingEl(btnMap, 'ping-red');
-    }
-    save();
-  }
-}
-
-const tmpPoiCandidate = new THREE.Vector3();
-
-/** Drives the one-time first-sight Wonder camera emphasis pulse and ambient Wonder shimmer motes. */
-function updatePoiFocus(dt: number) {
-  if (state !== 'play' || introSwoop) {
-    poiPulse = null;
-    poiFocus = Math.max(0, poiFocus - dt * 4.5);
-    if (poiFocus < 0.002) {
-      poiFocus = 0;
-      poiKind = 'none';
-      poiFocusHasPos = false;
-    }
-    poiFocusEl.style.setProperty('--poi', poiFocus.toFixed(3));
-    return;
-  }
-
-  // One-time discovery emphasis pulse when a Wonder first enters the frame (~4s smooth swell & release)
-  let targetFocus = 0;
-  if (poiPulse) {
-    poiPulse.t += dt;
-    if (poiPulse.t >= poiPulse.dur) {
-      poiPulse = null;
-    } else {
-      const pulseEase = Math.sin((poiPulse.t / poiPulse.dur) * Math.PI);
-      targetFocus = pulseEase * 0.95;
-      poiKind = poiPulse.kind;
-      tmpPoiCandidate.copy(poiPulse.pos);
-      if (!poiFocusHasPos) {
-        poiFocusPos.copy(tmpPoiCandidate);
-        poiFocusHasPos = true;
+const discoveryPtV = new THREE.Vector3();
+const discovery = new DiscoveryDirector({
+  terrain,
+  shrines: towers,
+  wonders,
+  projectToNdc: (x, y, z) => ndcV.set(x, y, z).project(camera),
+  effects: {
+    onRegionEntered: (biomeIndex, isFirst) => {
+      audio.playRegionEnter(biomeIndex, isFirst);
+      if (isFirst) save();
+    },
+    onShrineDiscovered: (shrineIndex, x, y, z) => {
+      audio.playDiscover();
+      discoveryPtV.set(x, y, z);
+      sparkles.burst(discoveryPtV, 32, '#ffc966', 6, 0.55, 1.2, 0.5);
+      spawnPickupRipple(discoveryPtV, '#ffc966', 4.0);
+      const marker = towerCompassEls[shrineIndex];
+      if (marker) pingEl(marker, 'ping');
+      wakeHud(4200);
+      save();
+    },
+    onWonderDiscovered: (_wonderId, x, y, z) => {
+      audio.playWonderDiscover();
+      triggerLetterbox(3900);
+      discoveryPtV.set(x, y, z);
+      sparkles.burst(discoveryPtV, 65, '#ffe27a', 11, 0.8, 1.8, 0.4);
+      spawnPickupRipple(discoveryPtV, '#ff7d63', 5.2);
+      const sc = toScreen(discoveryPtV);
+      if (sc.ok) {
+        spawnFlyMotes(sc.x, sc.y, btnMap, '#ef6a52', {
+          count: 1,
+          star: true,
+          dur: 860,
+          onArrive: () => pingEl(btnMap, 'ping-red'),
+        });
       } else {
-        poiFocusPos.lerp(tmpPoiCandidate, Math.min(1, dt * 6));
+        pingEl(btnMap, 'ping-red');
       }
-      poiFocusEl.style.setProperty('--poi-color', poiPulse.color);
-    }
-  }
+      save();
+    },
+    onMomentCaptured: (_momentId, x, y, z) => {
+      audio.playMomentCapture();
+      momentFrameEl.classList.remove('flash');
+      void momentFrameEl.offsetWidth;
+      momentFrameEl.classList.add('flash');
+      discoveryPtV.set(x, y, z);
+      sparkles.burst(discoveryPtV, 55, '#ffe8a3', 8, 0.65, 1.8, -0.4);
+      spawnFlyMotes(window.innerWidth * 0.5, window.innerHeight * 0.44, btnMap, '#ffe27a', {
+        count: 3,
+        star: true,
+        dur: 820,
+        onArrive: () => pingEl(btnMap, 'ping-gold'),
+      });
+      save();
+    },
+    setPoiVisual: (focus, color) => {
+      if (color) poiFocusEl.style.setProperty('--poi-color', color);
+      poiFocusEl.style.setProperty('--poi', focus.toFixed(3));
+    },
+    setMomentDwell: (progress, alignment) => {
+      momentFrameEl.style.setProperty('--dwell', progress.toFixed(3));
+      audio.updateMomentDwell(progress, alignment);
+    },
+    spawnSparkle: (x, y, z, vx, vy, vz, color, size, life, gravity, drag) => {
+      sparkles.spawn(x, y, z, vx, vy, vz, color, size, life, gravity, drag);
+    },
+  },
+});
+const visitedBiomes = discovery.visitedBiomes;
+const capturedMoments = discovery.capturedMoments;
 
-  const focusRate = targetFocus > poiFocus ? 5.0 : 4.5;
-  poiFocus += (targetFocus - poiFocus) * Math.min(1, dt * focusRate);
-  if (targetFocus <= 0 && poiFocus < 0.005) {
-    poiFocus = 0;
-    poiKind = 'none';
-    poiFocusHasPos = false;
-  }
-
-  poiFocusEl.style.setProperty('--poi', poiFocus.toFixed(3));
-
-  // Living ambient shimmer motes around a nearby Wonder (purely visual; no camera effect)
-  let nearWonder: Wonder | null = null;
-  let nearWonderProx = 0;
-  for (const w of wonders) {
-    const d = Math.hypot(w.def.x - player.pos.x, w.def.z - player.pos.z);
-    if (d > 70) continue;
-    const prox = smoothstep(70, 20, d);
-    if (prox > nearWonderProx) {
-      nearWonderProx = prox;
-      nearWonder = w;
-    }
-  }
-  if (nearWonder && nearWonderProx > 0.15) {
-    poiSparkleAcc += dt * (4 + nearWonderProx * 10);
-    const col = WONDER_SHIMMER_COLORS[nearWonder.def.id] ?? '#ffe27a';
-    while (poiSparkleAcc >= 1) {
-      poiSparkleAcc -= 1;
-      const a = Math.random() * Math.PI * 2;
-      const rr = 3 + Math.random() * Math.max(8, nearWonder.def.avoidR * 0.85);
-      sparkles.spawn(
-        nearWonder.def.x + Math.cos(a) * rr,
-        nearWonder.baseY + 1.2 + Math.random() * nearWonder.def.sightY * 1.15,
-        nearWonder.def.z + Math.sin(a) * rr,
-        (Math.random() - 0.5) * 0.8,
-        0.9 + Math.random() * 1.5,
-        (Math.random() - 0.5) * 0.8,
-        col,
-        0.38 + Math.random() * 0.35,
-        1.5 + Math.random() * 0.9,
-        0,
-        0.2,
-      );
-    }
-  } else {
-    poiSparkleAcc = 0;
-  }
+function runSightlineDiscovery(dt: number, force = false) {
+  discovery.checkSightlines(
+    dt,
+    { state, introSwoop: cameraRig.isIntroSwooping, cameraPos: camera.position, playerPos: player.pos },
+    force,
+  );
 }
 
-const tmpSundialTip = new THREE.Vector3();
-let sundialShimmerAcc = 0;
-
-/** Six Temporal Vistas (including Ice Spire Sundial & celestial parallax alignments). */
-function checkMoments(dt: number) {
-  // Living wordless shimmer at the Ice Spire's moving shadow tip when exploring nearby snowfields
-  if (!capturedMoments.has('sundial') && Math.hypot(player.pos.x - 24, player.pos.z + 198) < 88) {
-    const tip = computeSpireShadowTip(terrain, sunDir, tmpSundialTip);
-    if (tip) {
-      sundialShimmerAcc += dt * 12;
-      while (sundialShimmerAcc >= 1) {
-        sundialShimmerAcc -= 1;
-        const a = Math.random() * Math.PI * 2;
-        const r = Math.random() * 2.4;
-        sparkles.spawn(
-          tip.x + Math.cos(a) * r,
-          tip.y + 0.3 + Math.random() * 0.8,
-          tip.z + Math.sin(a) * r,
-          0,
-          0.9 + Math.random() * 0.9,
-          0,
-          Math.random() < 0.5 ? '#ffe694' : '#94f2ff',
-          0.36 + Math.random() * 0.25,
-          1.1,
-          0,
-          0.3,
-        );
-      }
-    }
-  } else {
-    sundialShimmerAcc = 0;
-  }
-
-  if (capturedMoments.size >= MOMENT_DEFS.length) {
-    momentFocus = Math.max(0, momentFocus - dt * 2);
-    momentFrameEl.style.setProperty('--dwell', '0');
-    audio.updateMomentDwell(0, 1);
-    return;
-  }
-  const { index: biomeIndex, weight: biomeWeight } = sampleDominantBiome(player.pos.x, player.pos.z);
+function stepDiscoverySystems(dt: number) {
   camera.getWorldDirection(lookDirV);
-  const calm = state === 'vista' || player.speedXZ < 6.5;
-  const ctx = {
-    biomeIndex,
-    biomeWeight,
-    x: player.pos.x,
-    y: player.pos.y,
-    z: player.pos.z,
-    timeOfDay,
-    nightFactor: celUniforms.uNightFactor.value,
-    sunsetFactor: celUniforms.uSunsetFactor.value,
+  discovery.step(dt, elapsed, {
+    state,
+    introSwoop: cameraRig.isIntroSwooping,
+    playerPos: player.pos,
+    playerSpeedXZ: player.speedXZ,
     lookDir: lookDirV,
     sunDir,
     moonDir: celUniforms.uMoonDir.value,
-    terrain,
-  };
-  let maxProgress = 0;
-  let maxAlign = 0;
-  for (const m of MOMENT_DEFS) {
-    if (capturedMoments.has(m.id)) continue;
-    if (m.alignment) maxAlign = Math.max(maxAlign, m.alignment(ctx));
-    const prev = momentDwell.get(m.id) ?? 0;
-    if (calm && m.matches(ctx)) {
-      maxAlign = 1;
-      const next = prev + dt;
-      if (next >= 2.2) {
-        capturedMoments.add(m.id);
-        momentDwell.delete(m.id);
-        audio.updateMomentDwell(0, 1);
-        audio.playMomentCapture();
-        momentFrameEl.style.setProperty('--dwell', '0');
-        momentFrameEl.classList.remove('flash');
-        void momentFrameEl.offsetWidth;
-        momentFrameEl.classList.add('flash');
-        const p = new THREE.Vector3(player.pos.x, player.pos.y + 2.0, player.pos.z);
-        sparkles.burst(p, 55, '#ffe8a3', 8, 0.65, 1.8, -0.4);
-        spawnFlyMotes(window.innerWidth * 0.5, window.innerHeight * 0.44, btnMap, '#ffe27a', {
-          count: 3,
-          star: true,
-          dur: 820,
-          onArrive: () => pingEl(btnMap, 'ping-gold'),
-        });
-        save();
-      } else {
-        momentDwell.set(m.id, next);
-        maxProgress = Math.max(maxProgress, next / 2.2);
-      }
-    } else if (prev > 0) {
-      const decayed = Math.max(0, prev - dt * 0.7);
-      if (decayed <= 0) momentDwell.delete(m.id);
-      else {
-        momentDwell.set(m.id, decayed);
-        maxProgress = Math.max(maxProgress, decayed / 2.2);
-      }
-    }
-  }
-  momentFocus += (maxProgress - momentFocus) * Math.min(1, dt * 4);
-  momentFrameEl.style.setProperty('--dwell', maxProgress.toFixed(3));
-  audio.updateMomentDwell(maxProgress, maxProgress > 0 ? 1 : maxAlign);
-}
-
-// ------------------------------------------------------------ Shrine Triangulation & Centroid Nexuses
-let activeTriangleId: string | null = null;
-const triLastChimed = new Map<string, number>();
-
-/** Activates Centroid Harmonic Nexus updrafts for completed △ domains and the Grand Hexagram Apex Spire. */
-function syncResonanceNexuses(announce: boolean) {
-  let newlyCompletedNotes: number[] | null = null;
-  for (const tri of RESONANCE_TRIANGLES) {
-    const [ia, ib, ic] = tri.verts;
-    const closed = towers[ia]?.activated && towers[ib]?.activated && towers[ic]?.activated;
-    if (!closed) continue;
-    const nexus = updrafts.find((u) => u.nexusTag === `tri:${tri.id}`);
-    if (nexus && !nexus.active) {
-      nexus.active = true;
-      if (announce) {
-        newlyCompletedNotes = [TOWER_NOTES[ia], TOWER_NOTES[ib], TOWER_NOTES[ic]];
-        sparkles.burst(new THREE.Vector3(nexus.x, nexus.base + 8, nexus.z), 48, '#ffe27a', 11, 0.7, 1.8, 0.5);
-      }
-    }
-  }
-  if (towers.every((t) => t.activated)) {
-    const apex = updrafts.find((u) => u.nexusTag === 'grand');
-    if (apex && !apex.active) {
-      apex.active = true;
-      if (announce) {
-        sparkles.burst(new THREE.Vector3(apex.x, apex.base + 12, apex.z), 90, '#ffe89c', 14, 0.85, 2.2, 0.2);
-      }
-    }
-  }
-  if (newlyCompletedNotes) {
-    window.setTimeout(() => audio.playTriangleTriad(newlyCompletedNotes!, false), 950);
-  }
-}
-
-/** Gently weaves a 3-note shrine triad when the explorer enters a closed resonance triangle domain. */
-function updateTriangleTriad() {
-  let insideId: string | null = null;
-  let insideVerts: readonly [number, number, number] | null = null;
-  for (const tri of RESONANCE_TRIANGLES) {
-    const [ia, ib, ic] = tri.verts;
-    if (!towers[ia]?.activated || !towers[ib]?.activated || !towers[ic]?.activated) continue;
-    const ta = towers[ia].def, tb = towers[ib].def, tc = towers[ic].def;
-    if (pointInTriangle(player.pos.x, player.pos.z, ta.x, ta.z, tb.x, tb.z, tc.x, tc.z)) {
-      insideId = tri.id;
-      insideVerts = tri.verts;
-      break;
-    }
-  }
-  if (insideId && insideId !== activeTriangleId && insideVerts) {
-    const last = triLastChimed.get(insideId) ?? -999;
-    if (elapsed - last > 24) {
-      triLastChimed.set(insideId, elapsed);
-      audio.playTriangleTriad(insideVerts.map((i) => TOWER_NOTES[i]), true);
-    }
-  }
-  activeTriangleId = insideId;
+    timeOfDay,
+    nightFactor: celUniforms.uNightFactor.value,
+    sunsetFactor: celUniforms.uSunsetFactor.value,
+  });
 }
 
 // ------------------------------------------------------------ Resonance & Aerial Vista
@@ -1472,7 +1150,7 @@ function activate(t: Tower) {
   gameMap.addReveal(t.def.x, t.def.z, REVEAL_RADIUS, 0);
   const u = updrafts.find((u) => u.towerIndex === t.index);
   if (u) u.active = true;
-  syncResonanceNexuses(true);
+  worldResonance.syncNexuses(true);
   player.staminaMax = staminaMaxFor();
   player.stamina = player.staminaMax;
   player.exhausted = false;
@@ -1482,7 +1160,7 @@ function activate(t: Tower) {
   save();
   btnInteract.hidden = true;
   sparkles.burst(new THREE.Vector3(t.def.x, t.base + 3.6, t.def.z), 85, '#7ff0ff', 12, 0.8, 1.9, 2);
-  cine = { tower: t, updraft: u, t: 0, upgradePlayed: false, updraftPlayed: false };
+  cameraRig.startShrineCinematic(u ?? null);
   state = 'cinematic';
 }
 
@@ -1491,9 +1169,7 @@ function startVista(t: Tower) {
   t.pulse();
   audio.playVista();
   state = 'vista';
-  camLiftTarget = 28;
-  camDistTarget = 40;
-  camPitch = Math.max(0.28, camPitch);
+  cameraRig.enterVista();
   setInteractIcon('return');
   btnInteract.classList.add('revisit');
   btnInteract.hidden = false;
@@ -1501,60 +1177,7 @@ function startVista(t: Tower) {
 
 function exitVista() {
   state = 'play';
-  camLiftTarget = 0;
-  camDistTarget = 10;
-}
-
-/**
- * 3-phase wordless resonance choreography:
- * 1) Stamina wheel visibly expands right beside the player with emerald sparkles.
- * 2) Camera lifts & orbits while softly framing the newly erupting updraft column.
- * 3) Sweeps back over the valley and opens the map to clear the fog.
- */
-function updateCinematic(dt: number) {
-  if (!cine) return;
-  cine.t += dt;
-  camLiftTarget = 24;
-  camDistTarget = 40;
-  camPitch += (0.36 - camPitch) * Math.min(1, dt * 1.5);
-  camYaw += dt * 0.34;
-
-  // Phase 1: Stamina upgrade visual beside player
-  if (!cine.upgradePlayed && cine.t >= 0.55) {
-    cine.upgradePlayed = true;
-    audio.playUpgrade();
-    triggerStaminaUpgradeVisual(false);
-    sparkles.burst(new THREE.Vector3(player.pos.x, player.pos.y + 1.4, player.pos.z), 46, '#8dff9a', 7.5, 0.55, 1.4, 0.5);
-  }
-
-  // Phase 2: Newly awakened updraft erupts with audible wind rush & sparkle plume
-  if (!cine.updraftPlayed && cine.updraft && cine.t >= 1.5) {
-    cine.updraftPlayed = true;
-    audio.playUpdraft();
-    const u = cine.updraft;
-    for (let k = 0; k < 48; k++) {
-      const a = Math.random() * Math.PI * 2;
-      const rr = Math.random() * u.r * 0.9;
-      sparkles.spawn(
-        u.x + Math.cos(a) * rr,
-        u.base + Math.random() * 14,
-        u.z + Math.sin(a) * rr,
-        -Math.sin(a) * 2.5,
-        12 + Math.random() * 10,
-        Math.cos(a) * 2.5,
-        '#c6fbff',
-        0.55 + Math.random() * 0.4,
-        2.1,
-        0,
-        0.15,
-      );
-    }
-  }
-
-  if (cine.t > 4.4) {
-    cine = null;
-    openMap(true);
-  }
+  cameraRig.exitVista();
 }
 
 // ------------------------------------------------------------ Player feedback (juice)
@@ -1566,7 +1189,7 @@ player.events = {
     audio.playLand(impact);
     if (impact > 9) {
       dust.dust(feet(), Math.min(26, Math.round(impact * 0.8)), 2 + impact * 0.12);
-      shake = Math.max(shake, Math.min(0.5, (impact - 9) / 40));
+      cameraRig.addShake(Math.min(0.5, (impact - 9) / 40));
     }
   },
   splash: (impact) => {
@@ -1597,8 +1220,8 @@ player.events = {
   },
   sonicSnap: (isSweet) => {
     audio.playSonicSnap(isSweet);
-    fovKick += isSweet ? 8.5 : 4.5;
-    if (isSweet) shake = Math.max(shake, 0.14);
+    cameraRig.addFovKick(isSweet ? 8.5 : 4.5);
+    if (isSweet) cameraRig.addShake(0.14);
     sparkles.burst(
       tmpV.set(player.pos.x, player.pos.y + 1.8, player.pos.z),
       isSweet ? 32 : 16,
@@ -1611,22 +1234,22 @@ player.events = {
   },
   wingStall: () => {
     audio.playWingStall();
-    fovKick -= 6;
-    shake = Math.max(shake, 0.28);
+    cameraRig.addFovKick(-6);
+    cameraRig.addShake(0.28);
     sparkles.burst(tmpV.set(player.pos.x, player.pos.y + 2.2, player.pos.z), 26, '#ff6d3a', 8, 0.45, 0.75, 4);
   },
   hydroSkip: (count) => {
     audio.playHydroSkip(count);
-    fovKick += 3.2 + count * 0.8;
-    shake = Math.max(shake, 0.05);
+    cameraRig.addFovKick(3.2 + count * 0.8);
+    cameraRig.addShake(0.05);
     const wp = tmpV.set(player.pos.x, WATER_LEVEL + 0.15, player.pos.z);
     sparkles.splash(wp, 16 + count * 3, 4.5 + count * 0.7);
     sparkles.burst(wp, 10, '#8ff7ff', 4.5, 0.35, 0.55, 4);
   },
   vault: () => {
     audio.playVault();
-    fovKick += 5.0;
-    shake = Math.max(shake, 0.06);
+    cameraRig.addFovKick(5.0);
+    cameraRig.addShake(0.06);
     sparkles.burst(feet(), 18, '#ffd86b', 6.5, 0.45, 0.7, 2);
     dust.dust(feet(), 10, 2.8);
   },
@@ -1676,7 +1299,7 @@ function onOrbs(got: number[]) {
       window.setTimeout(() => updateOrbRing(false), 1200);
     } else if (d.kind === 'peak') {
       // Summit orb: soft vista camera breath + downhill breeze ribbons inviting a glide
-      vistaBreath = 1.0;
+      cameraRig.triggerVistaBreath();
       audio.playPeakVista();
       const fx = Math.sin(player.facing), fz = Math.cos(player.facing);
       for (let k = 0; k < 22; k++) {
@@ -1749,8 +1372,8 @@ function onCourse(c: RingCourse, ev: CourseEvent) {
     const boosted = player.applyRingBoost(player.diving);
     if (boosted) {
       audio.playRingBoost(true);
-      fovKick += 8.5;
-      shake = Math.max(shake, 0.1);
+      cameraRig.addFovKick(8.5);
+      cameraRig.addShake(0.1);
       sparkles.burst(passed.p, 42, '#ffe27a', 11, 0.55, 1.0, 0.2);
     } else {
       sparkles.burst(passed.p, 26, '#bff8ff', 7, 0.6, 0.9, 0);
@@ -1768,7 +1391,7 @@ function onCourse(c: RingCourse, ev: CourseEvent) {
     audio.playRing(ev.index - 1);
     if (boosted) {
       audio.playRingBoost(true);
-      fovKick += 8.5;
+      cameraRig.addFovKick(8.5);
     }
     window.setTimeout(() => audio.playCourseDone(), 180);
     sparkles.burst(c.end, 95, '#ffe27a', 14, 0.8, 1.8, 1);
@@ -1989,117 +1612,71 @@ function updatePlayerFx(dt: number) {
 }
 
 // ------------------------------------------------------------ Camera
-const tmpCamPos = new THREE.Vector3();
-const tmpCineFocus = new THREE.Vector3();
-const tmpPoiLook = new THREE.Vector3();
-
-function updateCamera(dt: number) {
-  const look = input.consumeLook();
-  const hasLook = Math.abs(look.x) + Math.abs(look.y) > 0.5;
-  if (state === 'play' || state === 'vista') {
-    camYaw -= look.x * 0.0055;
-    camPitch = Math.min(1.25, Math.max(-0.32, camPitch + look.y * 0.0045));
-  }
-  if (hasLook && state === 'play') dismissOnboardHint();
-  lookIdle = hasLook ? 0 : lookIdle + dt;
-
-  if (vistaBreath > 0) vistaBreath = Math.max(0, vistaBreath - dt * 0.42);
-  const breathEase = Math.sin(Math.min(1, vistaBreath) * Math.PI);
-
-  if (state === 'play') {
-    // Dynamic framing per movement mode + summit vista breath + one-time Wonder discovery zoom-in
-    const baseDist = player.gliding ? (player.diving ? 14.5 : 12.5) : player.climbing ? 9 : player.sprinting ? 11 : 10;
-    const poiDistPull = poiFocus * 1.1;
-    camDistTarget = Math.max(6.8, baseDist + breathEase * 2.6 - poiDistPull);
-    // While gliding, ease the camera behind the flight direction
-    if (player.gliding && lookIdle > 1.2) {
-      const behind = player.facing + Math.PI;
-      camYaw += wrap(behind - camYaw) * Math.min(1, dt * 0.9);
-    } else if (!player.gliding && poiFocus > 0.14 && poiFocusHasPos && lookIdle > 0.45) {
-      // Softly guide camera framing toward a newly discovered Wonder when the player isn't actively turning
-      const dx = poiFocusPos.x - player.pos.x;
-      const dz = poiFocusPos.z - player.pos.z;
-      if (Math.hypot(dx, dz) > 4.5) {
-        const targetYaw = Math.atan2(-dx, -dz);
-        camYaw += wrap(targetYaw - camYaw) * Math.min(1, dt * 0.55 * poiFocus);
+const cameraRig = new CameraRig({
+  terrain,
+  camera: {
+    setPosition: (x, y, z) => { camera.position.set(x, y, z); },
+    lookAt: (x, y, z) => { camera.lookAt(x, y, z); },
+    getFov: () => camera.fov,
+    setFov: (fov) => { camera.fov = fov; camera.updateProjectionMatrix(); },
+  },
+  effects: {
+    setSpeedlines: (opacity) => { speedlines.style.opacity = String(opacity); },
+    onFirstLook: () => dismissOnboardHint(),
+    onCinematicUpgrade: () => {
+      audio.playUpgrade();
+      triggerStaminaUpgradeVisual(false);
+      sparkles.burst(new THREE.Vector3(player.pos.x, player.pos.y + 1.4, player.pos.z), 46, '#8dff9a', 7.5, 0.55, 1.4, 0.5);
+    },
+    onCinematicUpdraft: (u) => {
+      audio.playUpdraft();
+      for (let k = 0; k < 48; k++) {
+        const a = Math.random() * Math.PI * 2;
+        const rr = Math.random() * u.r * 0.9;
+        sparkles.spawn(
+          u.x + Math.cos(a) * rr,
+          u.base + Math.random() * 14,
+          u.z + Math.sin(a) * rr,
+          -Math.sin(a) * 2.5,
+          12 + Math.random() * 10,
+          Math.cos(a) * 2.5,
+          '#c6fbff',
+          0.55 + Math.random() * 0.4,
+          2.1,
+          0,
+          0.15,
+        );
       }
-    }
-  }
-  const kick = state === 'play'
-    ? (player.sprinting ? 6 : 0)
-      + (player.gliding ? 5 + Math.min(10, player.speedXZ * 0.35) + (player.diving ? 8 : 0) : 0)
-      + breathEase * 4.5
-      - momentFocus * 4.5
-      - poiFocus * 11.5
-    : state === 'vista'
-      ? -momentFocus * 4.5
-      : 0;
-  fovKick += (kick - fovKick) * Math.min(1, dt * 3.4);
-  const fov = baseFov + fovKick;
-  if (Math.abs(camera.fov - fov) > 0.05) { camera.fov = fov; camera.updateProjectionMatrix(); }
+    },
+    onCinematicDone: () => openMap(true),
+  },
+});
 
-  camDist += (camDistTarget - camDist) * Math.min(1, dt * 2.6);
-  camLift += (camLiftTarget - camLift) * Math.min(1, dt * 2.2);
-  const target = new THREE.Vector3(player.pos.x, player.pos.y + 1.6 + camLift, player.pos.z);
-  camTarget.lerp(target, Math.min(1, dt * (player.gliding ? 14 : 10)));
-
-  // During shrine resonance Phase 2, smoothly swing gaze briefly toward the newly awakened updraft;
-  // during a one-time Wonder discovery pulse, shift focus toward the Wonder while keeping the explorer framed.
-  if (state === 'cinematic' && cine?.updraft) {
-    const u = cine.updraft;
-    const w = smoothstep(1.3, 2.0, cine.t) * (1 - smoothstep(3.3, 4.1, cine.t));
-    tmpCineFocus.set(u.x, u.base + 14, u.z);
-    camLook.copy(camTarget).lerp(tmpCineFocus, w * 0.68);
-  } else if (state === 'play' && poiFocus > 0.005 && poiFocusHasPos) {
-    tmpPoiLook.subVectors(poiFocusPos, camTarget);
-    const dist = tmpPoiLook.length();
-    if (dist > 24) tmpPoiLook.multiplyScalar(24 / dist);
-    tmpPoiLook.add(camTarget);
-    camLook.copy(camTarget).lerp(tmpPoiLook, poiFocus * 0.46);
-  } else {
-    camLook.copy(camTarget);
-  }
-
-  const cp = Math.cos(camPitch);
-  tmpCamPos.set(
-    camTarget.x + Math.sin(camYaw) * cp * camDist,
-    camTarget.y + Math.sin(camPitch) * camDist,
-    camTarget.z + Math.cos(camYaw) * cp * camDist,
-  );
-  const floor = Math.max(terrain.height(tmpCamPos.x, tmpCamPos.z), WATER_LEVEL) + 0.8;
-  if (tmpCamPos.y < floor) tmpCamPos.y = floor;
-
-  // Smooth opening swoop from title orbit down to the player (yields faster when player moves/looks)
-  if (introSwoop && state === 'play') {
-    const activeInput = hasLook || Math.hypot(input.move.x, input.move.y) > 0.12 || input.jump;
-    introSwoop.t += dt * (activeInput ? 2.6 : 1.0);
-    const p = Math.min(1, introSwoop.t / introSwoop.dur);
-    const e = 1 - Math.pow(1 - p, 3);
-    camera.position.lerpVectors(introSwoop.fromPos, tmpCamPos, e);
-    const lookPt = tmpCineFocus.lerpVectors(introSwoop.fromLook, camLook, e);
-    camera.lookAt(lookPt);
-    if (p >= 1) introSwoop = null;
-  } else {
-    camera.position.copy(tmpCamPos);
-    camera.lookAt(camLook);
-  }
-
-  if (shake > 0.001) {
-    camera.position.x += (Math.random() - 0.5) * shake;
-    camera.position.y += (Math.random() - 0.5) * shake;
-    shake *= Math.pow(0.002, dt);
-  }
-
-  const sl = state === 'play'
-    ? (player.gliding ? smoothstep(11, 22, player.speedXZ - player.vel.y * 0.5) : 0) + (player.sprinting ? 0.22 : 0)
-    : 0;
-  speedlines.style.opacity = String(Math.min(0.85, sl));
+const focusOverrideV = new THREE.Vector3();
+function getFocusVec(): THREE.Vector3 {
+  const ov = cameraRig.getOverridePos();
+  return ov ? focusOverrideV.set(ov.x, ov.y, ov.z) : player.pos;
 }
 
-function updateTitleCamera(t: number) {
-  const a = t * 0.04;
-  camera.position.set(Math.sin(a) * 250, 125, Math.cos(a) * 250);
-  camera.lookAt(0, 20, 0);
+function stepCameraRig(dt: number) {
+  const look = input.consumeLook();
+  cameraRig.update(dt, {
+    state,
+    lookX: look.x,
+    lookY: look.y,
+    activeMoveInput: Math.hypot(input.move.x, input.move.y) > 0.12 || input.jump,
+    player: {
+      pos: player.pos,
+      velY: player.vel.y,
+      facing: player.facing,
+      speedXZ: player.speedXZ,
+      gliding: player.gliding,
+      diving: player.diving,
+      climbing: player.climbing,
+      sprinting: player.sprinting,
+    },
+    emphasis: discovery.getCameraEmphasis(),
+  });
 }
 
 // ------------------------------------------------------------ Audio environment query
@@ -2114,10 +1691,6 @@ function sampleWaterProximity(x: number, z: number): number {
 let lastT = performance.now();
 let saveTimer = 0;
 const chest = new THREE.Vector3();
-const FAR_POS = new THREE.Vector3(0, -9999, 0);
-
-// Optional dev-only camera override for clean visual verification shots
-let camOverride: { pos: THREE.Vector3; look: THREE.Vector3 } | null = null;
 const titleBiomeWeights = new Float32Array([1, 0, 0, 0, 0, 0]);
 
 const camFwdV = new THREE.Vector3();
@@ -2137,7 +1710,7 @@ const orbsCtx: OrbsPlayerContext = {
     spawnPickupRipple(p, '#ffb878', 3.0);
   },
   onEchoPing: (pan, proximity, x, y, z) => {
-    audio.playEchoPing(pan, proximity, currentBiome);
+    audio.playEchoPing(pan, proximity, discovery.currentBiome);
     // Subtle acoustic air shimmer without giving away a stared-at orb
     for (let k = 0; k < 4; k++) {
       const a = (k / 4) * Math.PI * 2 + elapsed;
@@ -2160,99 +1733,16 @@ function getOrbsContext(): OrbsPlayerContext {
   return orbsCtx;
 }
 
-const wonderCtx: WonderPlayerContext = {
-  x: 0, y: 0, z: 0, vx: 0, vz: 0, speedXZ: 0, mode: 'ground', sprint: false, lookDirX: 0, lookDirZ: -1,
-};
-const phase3BurstV = new THREE.Vector3();
-const slipDirV = new THREE.Vector2();
-let slipChimeCd = 0;
-let slipChimeStep = 0;
-
-function stepPhase3Systems(dt: number, t: number, interactive: boolean) {
-  if (slipChimeCd > 0) slipChimeCd = Math.max(0, slipChimeCd - dt);
-
-  // 1. Echo-Butterfly cross-session glide ghost & BirdFlocks Crane slipstreams
-  const bf = echoButterfly.update(dt, t, player.pos, interactive && player.gliding);
-  let slip = bf.slipstream;
-  if (interactive && player.gliding) {
-    const birdSlip = birdFlocks.sampleSlipstream(player.pos.x, player.pos.y, player.pos.z, slipDirV);
-    slip = Math.max(slip, birdSlip);
-  }
-  player.slipstream = interactive && player.gliding ? slip : 0;
-  if (interactive && player.gliding && slip > 0.25 && slipChimeCd <= 0) {
-    slipChimeCd = 0.85;
-    audio.playSlipstreamChime(slipChimeStep++);
-    sparkles.burst(phase3BurstV.set(player.pos.x, player.pos.y + 1.2, player.pos.z), 12, bf.slipstream > 0.25 ? '#ffe288' : '#7fffe6', 5.2, 0.42, 0.75, 0);
-  }
-
-  // 2. Echo-Forge self-forged reverse wind-gate course
-  const isAirborne = player.mode === 'air' || player.mode === 'glide';
-  const forgeEv = echoForge.update(
-    dt,
-    t,
-    interactive ? player.pos : FAR_POS,
-    player.vel,
-    interactive && isAirborne,
-    interactive && player.gliding,
-  );
-  if (forgeEv && interactive) {
-    if (forgeEv.burstPos) {
-      phase3BurstV.set(forgeEv.burstPos[0], forgeEv.burstPos[1], forgeEv.burstPos[2]);
-      sparkles.burst(phase3BurstV, forgeEv.completed ? 65 : 24, forgeEv.reverse ? '#72fff0' : '#ffbe55', forgeEv.completed ? 11 : 6.5, 0.55, 1.1, 0.2);
-    }
-    if (forgeEv.completed) {
-      audio.playCourseDone();
-      player.stamina = player.staminaMax;
-      player.exhausted = false;
-    } else if (forgeEv.failed) {
-      audio.playCourseFail();
-    } else if (forgeEv.gateIndex !== undefined) {
-      audio.playForgeGate(forgeEv.gateIndex, !!forgeEv.reverse);
-    }
-    if (forgeEv.turnaroundImpulse) {
-      const [ix, iy, iz] = forgeEv.turnaroundImpulse;
-      player.applyImpulse(ix, iy, iz, true);
-      audio.playWonderGust(true);
-    }
-    if (forgeEv.boostImpulse) {
-      const [ix, iy, iz] = forgeEv.boostImpulse;
-      player.applyImpulse(ix, iy, iz, false);
-    }
-  }
-
-  // 3. Six Living Temperamental Wonders near-field ecology
-  if (!interactive || introSwoop) return;
-  camera.getWorldDirection(camFwdV);
-  const fLen = Math.hypot(camFwdV.x, camFwdV.z) || 1;
-  wonderCtx.x = player.pos.x;
-  wonderCtx.y = player.pos.y;
-  wonderCtx.z = player.pos.z;
-  wonderCtx.vx = player.vel.x;
-  wonderCtx.vz = player.vel.z;
-  wonderCtx.speedXZ = player.speedXZ;
-  wonderCtx.mode = player.mode;
-  wonderCtx.sprint = player.sprinting;
-  wonderCtx.lookDirX = camFwdV.x / fLen;
-  wonderCtx.lookDirZ = camFwdV.z / fLen;
-
-  for (const w of wonders) {
-    const ev = w.updateInteraction(dt, t, wonderCtx);
-    if (!ev) continue;
-    if (ev.startled) audio.playShyStartle();
-    if (ev.gust) audio.playWonderGust(ev.gust === 'bright');
-    if (ev.noteStep !== undefined) audio.playWonderNote(ev.noteStep, ev.biomeIndex, !!ev.completed);
-    if (ev.impulse) {
-      const [ix, iy, iz] = ev.impulse;
-      player.applyImpulse(ix, iy, iz, iy > 4);
-    }
-    if (ev.blessing === 'petalGrace') player.petalGraceT = 18;
-    else if (ev.blessing === 'iceGlaze') player.iceGlazeT = 18;
-    if (ev.completed) wonderRewards.add(ev.wonderId);
-    if (ev.burstPos) {
-      phase3BurstV.set(ev.burstPos[0], ev.burstPos[1], ev.burstPos[2]);
-      sparkles.burst(phase3BurstV, ev.completed ? 44 : 18, ev.burstColor ?? '#ffe27a', ev.completed ? 9.5 : 5.5, 0.5, 1.05, 0.35);
-    }
-  }
+function stepWorldResonance(dt: number, t: number, interactive: boolean) {
+  const swooping = cameraRig.isIntroSwooping;
+  if (interactive && !swooping) camera.getWorldDirection(camFwdV);
+  worldResonance.step(dt, t, {
+    player,
+    interactive,
+    introSwoop: swooping,
+    lookDirX: camFwdV.x,
+    lookDirZ: camFwdV.z,
+  });
 }
 
 function frame() {
@@ -2266,10 +1756,10 @@ function frame() {
   let onStone = false;
 
   if (state === 'title') {
-    updateTitleCamera(elapsed);
+    cameraRig.updateTitle(elapsed);
   } else {
     if (state === 'play') {
-      player.update(dt, input, camYaw, world);
+      player.update(dt, input, cameraRig.yaw, world);
       gameMap.explore(player.pos.x, player.pos.z);
       moveSpeed = player.climbing
         ? Math.min(1, Math.hypot(input.move.x, input.move.y))
@@ -2299,43 +1789,39 @@ function frame() {
         else startVista(nearTower);
       }
       if (input.map) openMap();
-      updateRegionTracking(dt);
-      updateTriangleTriad();
-      checkDiscovery(dt);
-      checkMoments(dt);
-      updatePoiFocus(dt);
+      runSightlineDiscovery(dt);
+      stepDiscoverySystems(dt);
 
       chest.set(player.pos.x, player.pos.y + 1.0, player.pos.z);
       onOrbs(orbs.update(elapsed, dt, chest, true, getOrbsContext()));
-      const courseProbe = introSwoop ? FAR_POS : chest;
+      const courseProbe = cameraRig.isIntroSwooping ? FAR_POS : chest;
       for (const c of courses) onCourse(c, c.update(elapsed, dt, courseProbe, sparkles));
       tickReplayableCourses();
-      stepPhase3Systems(dt, elapsed, true);
+      stepWorldResonance(dt, elapsed, true);
       orbComboT -= dt;
       updatePlayerFx(dt);
 
       saveTimer += dt;
       if (saveTimer > 5) { saveTimer = 0; save(); }
     } else {
-      updatePoiFocus(dt);
       chest.set(player.pos.x, player.pos.y + 1.0, player.pos.z);
       orbs.update(elapsed, dt, chest, false);
       for (const c of courses) c.update(elapsed, dt, FAR_POS);
-      stepPhase3Systems(dt, elapsed, false);
+      stepWorldResonance(dt, elapsed, false);
       actionCueEl.classList.remove('show');
       if (state === 'vista') {
-        checkDiscovery(dt);
-        checkMoments(dt);
+        runSightlineDiscovery(dt);
+        stepDiscoverySystems(dt);
         if (input.action || input.jump || Math.hypot(input.move.x, input.move.y) > 0.18) {
           exitVista();
         } else if (input.map) {
           openMap();
         }
       } else if (state === 'cinematic') {
-        audio.updateMomentDwell(0);
-        momentFrameEl.style.setProperty('--dwell', '0');
-        updateCinematic(dt);
+        discovery.suspendFocus();
+        cameraRig.stepCinematic(dt);
       } else if (state === 'map') {
+        stepDiscoverySystems(dt);
         if (input.map) {
           closeMap();
         } else {
@@ -2344,26 +1830,22 @@ function frame() {
           syncMapControls();
           gameMap.draw(mapCanvas, towers, elapsed, visitedBiomes, wonders, playerMapPose());
         }
+      } else {
+        stepDiscoverySystems(dt);
       }
     }
-    if (camOverride) {
-      camera.position.copy(camOverride.pos);
-      camera.lookAt(camOverride.look);
-    } else {
-      updateCamera(dt);
-    }
+    stepCameraRig(dt);
     updateCompass();
     updateStamina(dt);
     updateTrialHud(dt);
   }
 
   // Smooth regional atmosphere blending (clear meadow baseline on title overview)
+  const focusPos = getFocusVec();
   if (state === 'title') {
     updateBiomeAtmosphere(titleBiomeWeights, dt, false);
   } else {
-    const focusX = camOverride ? camOverride.pos.x : player.pos.x;
-    const focusZ = camOverride ? camOverride.pos.z : player.pos.z;
-    sampleBiomeWeights(focusX, focusZ, curBiomeWeights);
+    sampleBiomeWeights(focusPos.x, focusPos.z, curBiomeWeights);
     updateBiomeAtmosphere(curBiomeWeights, dt, false);
   }
 
@@ -2377,7 +1859,7 @@ function frame() {
     aerial: state === 'cinematic' || state === 'vista' || player.gliding,
     glide: player.gliding ? Math.max(0.08, Math.min(1, (player.speedXZ + Math.abs(player.vel.y)) / 22)) : 0,
     climbing: player.climbing,
-    biomeIndex: state === 'title' ? 0 : currentBiome,
+    biomeIndex: state === 'title' ? 0 : discovery.currentBiome,
     nightFactor: celUniforms.uNightFactor.value,
   });
 
@@ -2401,7 +1883,6 @@ function frame() {
     grassField.group.visible = false;
     ambientMotes.points.visible = false;
   } else {
-    const focusPos = camOverride ? camOverride.pos : player.pos;
     updateSunShadow(focusPos.x, focusPos.y, focusPos.z);
     grassField.group.visible = true;
     grassField.update(focusPos);
@@ -2409,8 +1890,7 @@ function frame() {
     ambientMotes.update(focusPos, dt, curBiomeWeights);
   }
 
-  const viewerPos = camOverride ? camOverride.pos : player.pos;
-  towers.forEach((t) => t.update(elapsed, dt, viewerPos, state === 'title'));
+  towers.forEach((t) => t.update(elapsed, dt, focusPos, state === 'title'));
   wonders.forEach((w) => w.update(elapsed));
   updrafts.forEach((u) => u.update(elapsed, dt, sparkles, state === 'title' ? camera.position : player.pos));
   birdFlocks.update(elapsed);
@@ -2422,7 +1902,7 @@ function frame() {
   });
   sky.position.copy(camera.position);
   input.clearPresses();
-  ultraQuality.render(state === 'title' ? camera.position : (camOverride ? camOverride.pos : player.pos));
+  ultraQuality.render(state === 'title' ? camera.position : focusPos);
   requestAnimationFrame(frame);
 }
 
@@ -2491,14 +1971,12 @@ function resize() {
   composer.setSize(w, h);
   bloomPass.resolution.set(Math.max(1, Math.floor(w * 0.5)), Math.max(1, Math.floor(h * 0.5)));
   camera.aspect = w / h;
-  baseFov = w < h ? 72 : 62;
-  camera.fov = baseFov + fovKick;
-  camera.updateProjectionMatrix();
+  const fovBase = cameraRig.onResize(w, h);
   const ph = h * pr;
-  sparkles.setViewport(ph, baseFov);
-  dust.setViewport(ph, baseFov);
-  ambientMotes.setViewport(ph, baseFov);
-  ultraQuality.resize(w, h, pr, baseFov);
+  sparkles.setViewport(ph, fovBase);
+  dust.setViewport(ph, fovBase);
+  ambientMotes.setViewport(ph, fovBase);
+  ultraQuality.resize(w, h, pr, fovBase);
 }
 window.addEventListener('resize', resize);
 setQualityMode(resolveInitialQuality(), false, false);
@@ -2529,15 +2007,7 @@ function startGame() {
   updateCounter();
 
   // Capture title orbit camera for a smooth swoop down behind the player
-  const fromPos = camera.position.clone();
-  const fromLook = new THREE.Vector3(0, 20, 0);
-  camLift = 0;
-  camLiftTarget = 0;
-  camDist = 10;
-  camDistTarget = 10;
-  camPitch = 0.24;
-  camTarget.set(player.pos.x, player.pos.y + 1.6, player.pos.z);
-  introSwoop = { fromPos, fromLook, t: 0, dur: 2.1 };
+  cameraRig.beginIntroSwoop(camera.position, player.pos);
 
   titleScreen.classList.add('leaving');
   window.setTimeout(() => { titleScreen.hidden = true; }, 650);
@@ -2602,29 +2072,29 @@ if (import.meta.env.DEV) {
     player, towers, wonders, terrain, gameMap, activate, startVista, openMap, closeMap, audio, orbs, updrafts, courses,
     birdFlocks, echoButterfly, echoForge, wonderRewards, world,
     camera, BIOMES, visitedBiomes, capturedMoments,
-    getPoiFocus: () => ({ focus: poiFocus, kind: poiKind }),
+    getPoiFocus: () => {
+      const e = discovery.getCameraEmphasis();
+      return { focus: e.poiFocus, kind: e.poiKind };
+    },
     getFov: () => camera.fov,
-    getBaseFov: () => baseFov,
+    getBaseFov: () => cameraRig.baseFov,
     getQuality: () => ultraQuality.getMode(),
     setQuality: (mode: QualityMode) => setQualityMode(mode, false, false),
-    setYaw: (y: number) => { camYaw = y; },
-    setPitch: (p: number) => { camPitch = p; },
+    setYaw: (y: number) => { cameraRig.setYaw(y); },
+    setPitch: (p: number) => { cameraRig.setPitch(p); },
     setTime: (tod: number) => { timeGlide = null; timeOfDay = ((tod % 1) + 1) % 1; applyDayNight(timeOfDay); },
     setCamOverride: (pos: [number, number, number] | null, look?: [number, number, number]) => {
-      if (!pos || !look) { camOverride = null; return; }
-      camOverride = { pos: new THREE.Vector3(...pos), look: new THREE.Vector3(...look) };
-      sampleBiomeWeights(pos[0], pos[2], curBiomeWeights);
-      updateBiomeAtmosphere(curBiomeWeights, 1, true);
+      cameraRig.setOverride(pos, look);
+      if (pos && look) {
+        sampleBiomeWeights(pos[0], pos[2], curBiomeWeights);
+        updateBiomeAtmosphere(curBiomeWeights, 1, true);
+      }
     },
     snapAt: (x: number, z: number, yaw: number, pitch: number, tod: number) => {
-      camOverride = null;
-      introSwoop = null;
       const h = Math.max(world.ground(x, z, 0), WATER_LEVEL);
       player.place(x, h, z);
-      camYaw = yaw;
-      camPitch = pitch;
-      camTarget.set(x, h + 1.6, z);
-      updateCamera(1 / 60);
+      cameraRig.snap(x, h, z, yaw, pitch);
+      stepCameraRig(1 / 60);
       camera.updateMatrixWorld();
       timeGlide = null;
       timeOfDay = ((tod % 1) + 1) % 1;
@@ -2635,15 +2105,9 @@ if (import.meta.env.DEV) {
     /** Deterministically run sightline discovery (dev testing only). */
     stepDiscovery: (dt = 0.3) => {
       if (state === 'play' || state === 'vista') {
-        if (camOverride) {
-          camera.position.copy(camOverride.pos);
-          camera.lookAt(camOverride.look);
-        } else {
-          updateCamera(1 / 60);
-        }
+        stepCameraRig(1 / 60);
         camera.updateMatrixWorld();
-        discoverTimer = 0;
-        checkDiscovery(dt);
+        runSightlineDiscovery(dt, true);
       }
       return towers.map((t) => t.discovered);
     },
@@ -2653,15 +2117,15 @@ if (import.meta.env.DEV) {
       const log: string[] = [];
       for (let i = 0; i < n; i++) {
         elapsed += 1 / 60;
-        player.update(1 / 60, { move: { x: mx, y: my }, jump: i === jumpAt, sprint }, camYaw, world);
+        player.update(1 / 60, { move: { x: mx, y: my }, jump: i === jumpAt, sprint }, cameraRig.yaw, world);
         gameMap.explore(player.pos.x, player.pos.z);
         chest.set(player.pos.x, player.pos.y + 1.0, player.pos.z);
         for (const c of courses) { const ev = c.update(elapsed, 1 / 60, chest, sparkles); if (ev) log.push(`${c.name}:${ev.type}${ev.index}`); }
         const got = orbs.update(elapsed, 1 / 60, chest, true, getOrbsContext());
         if (got.length) log.push(`orb${got.join(',')}`);
         birdFlocks.update(elapsed);
-        stepPhase3Systems(1 / 60, elapsed, true);
-        checkDiscovery(1 / 60);
+        stepWorldResonance(1 / 60, elapsed, true);
+        runSightlineDiscovery(1 / 60);
       }
       return { mode: player.mode, pos: player.pos.toArray().map((v) => +v.toFixed(2)), st: +player.stamina.toFixed(1), ex: player.exhausted, log };
     },
@@ -2672,14 +2136,12 @@ if (import.meta.env.DEV) {
         if (state === 'play') {
           chest.set(player.pos.x, player.pos.y + 1.0, player.pos.z);
           orbs.update(elapsed, dt, chest, false, getOrbsContext());
-          const courseProbe = introSwoop ? FAR_POS : chest;
+          const courseProbe = cameraRig.isIntroSwooping ? FAR_POS : chest;
           for (const c of courses) onCourse(c, c.update(elapsed, dt, courseProbe, sparkles));
           birdFlocks.update(elapsed);
-          stepPhase3Systems(dt, elapsed, true);
-          updateRegionTracking(dt);
-          checkMoments(dt);
-          updatePoiFocus(dt);
-          updateCamera(dt);
+          stepWorldResonance(dt, elapsed, true);
+          stepDiscoverySystems(dt);
+          stepCameraRig(dt);
           updateCompass();
         } else if (state === 'map') {
           gameMap.stepView(dt);
