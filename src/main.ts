@@ -5,7 +5,14 @@ import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPa
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import './style.css';
 import { WATER_LEVEL, smoothstep } from './terrain';
-import { createIslandTerrain } from './world-layout';
+import {
+  createIslandTerrain,
+  RESONANCE_CHORDS,
+  RESONANCE_TRIANGLES,
+  TOWER_NOTES,
+  pointInTriangle,
+  pointToSegment2D,
+} from './world-layout';
 import {
   createSky, createTerrainMesh, createWater, createVegetation, createClouds,
   createAurora, createKarstCloudSea, BirdFlocks,
@@ -22,10 +29,10 @@ import { Input } from './input';
 import { GameMap } from './map';
 import { NatureAudio } from './audio';
 import { Particles, AmbientMotes } from './fx';
-import { createWilds, RingCourse, type Updraft, type CourseEvent } from './collectibles';
+import { createWilds, RingCourse, type Updraft, type CourseEvent, type OrbsPlayerContext } from './collectibles';
 import { updateCelTime, updateDayNight, updateBiomeAtmosphere, celUniforms, DAY_PRESETS } from './cel';
 import { BIOMES, BIOME_COUNT, sampleBiomeWeights, sampleDominantBiome } from './biomes';
-import { WONDER_DEFS, MOMENT_DEFS, Wonder } from './landmarks';
+import { WONDER_DEFS, MOMENT_DEFS, Wonder, computeSpireShadowTip } from './landmarks';
 import { UltraQualityPipeline, type QualityMode } from './ultra-quality';
 import type { DevGame, GameState, PoiFocusKind } from './dev-harness';
 
@@ -364,6 +371,26 @@ const world: WorldQuery = {
   },
   surface(x, z, fx, fz, out) {
     return terrain.surfaceProfile(x, z, fx, fz, out);
+  },
+  tailwind(x, y, z, out) {
+    const h = terrain.height(x, z);
+    const agl = y - Math.max(h, WATER_LEVEL);
+    if (agl < 4.5 || agl > 95) return 0;
+    let best = 0;
+    for (const chord of RESONANCE_CHORDS) {
+      const ta = towers[chord.a];
+      const tb = towers[chord.b];
+      if (!ta?.activated || !tb?.activated) continue;
+      const seg = pointToSegment2D(x, z, ta.def.x, ta.def.z, tb.def.x, tb.def.z);
+      if (seg.dist > 22) continue;
+      const gilded = !!chord.wonderId && wonders.some((w) => w.def.id === chord.wonderId && w.discovered);
+      const s = smoothstep(22, 5, seg.dist) * (gilded ? 1.45 : 1.0);
+      if (s > best) {
+        best = s;
+        out.set(seg.dirX, seg.dirZ);
+      }
+    }
+    return best;
   },
 };
 
@@ -793,7 +820,7 @@ function applySave() {
   gameMap.reset();
   towers.forEach((t) => { t.discovered = false; t.setActivated(false); });
   wonders.forEach((w) => { w.discovered = false; });
-  updrafts.forEach((u) => { if (u.towerIndex >= 0) u.active = false; });
+  updrafts.forEach((u) => { if (u.towerIndex >= 0 || u.nexusTag) u.active = false; });
   orbs.defs.forEach((d, i) => { orbs.setCollected(i, false); if (d.kind === 'reward') orbs.hide(i); });
   courses.forEach((c) => { c.discovered = false; c.setDone(false); });
   courseDoneAt.clear();
@@ -830,6 +857,7 @@ function applySave() {
     });
     (s.moments ?? []).forEach((id) => capturedMoments.add(id));
     gameMap.loadTrail(s.explored);
+    syncResonanceNexuses(false);
   }
   resetPlayer();
   if (s?.pos) {
@@ -1207,12 +1235,43 @@ function updatePoiFocus(dt: number) {
   }
 }
 
-/** Five Temporal Vistas: pause calmly in the right place & time of day to capture. */
+const tmpSundialTip = new THREE.Vector3();
+let sundialShimmerAcc = 0;
+
+/** Six Temporal Vistas (including Ice Spire Sundial & celestial parallax alignments). */
 function checkMoments(dt: number) {
+  // Living wordless shimmer at the Ice Spire's moving shadow tip when exploring nearby snowfields
+  if (!capturedMoments.has('sundial') && Math.hypot(player.pos.x - 24, player.pos.z + 198) < 88) {
+    const tip = computeSpireShadowTip(terrain, sunDir, tmpSundialTip);
+    if (tip) {
+      sundialShimmerAcc += dt * 12;
+      while (sundialShimmerAcc >= 1) {
+        sundialShimmerAcc -= 1;
+        const a = Math.random() * Math.PI * 2;
+        const r = Math.random() * 2.4;
+        sparkles.spawn(
+          tip.x + Math.cos(a) * r,
+          tip.y + 0.3 + Math.random() * 0.8,
+          tip.z + Math.sin(a) * r,
+          0,
+          0.9 + Math.random() * 0.9,
+          0,
+          Math.random() < 0.5 ? '#ffe694' : '#94f2ff',
+          0.36 + Math.random() * 0.25,
+          1.1,
+          0,
+          0.3,
+        );
+      }
+    }
+  } else {
+    sundialShimmerAcc = 0;
+  }
+
   if (capturedMoments.size >= MOMENT_DEFS.length) {
     momentFocus = Math.max(0, momentFocus - dt * 2);
     momentFrameEl.style.setProperty('--dwell', '0');
-    audio.updateMomentDwell(0);
+    audio.updateMomentDwell(0, 1);
     return;
   }
   const { index: biomeIndex, weight: biomeWeight } = sampleDominantBiome(player.pos.x, player.pos.z);
@@ -1228,17 +1287,23 @@ function checkMoments(dt: number) {
     nightFactor: celUniforms.uNightFactor.value,
     sunsetFactor: celUniforms.uSunsetFactor.value,
     lookDir: lookDirV,
+    sunDir,
+    moonDir: celUniforms.uMoonDir.value,
+    terrain,
   };
   let maxProgress = 0;
+  let maxAlign = 0;
   for (const m of MOMENT_DEFS) {
     if (capturedMoments.has(m.id)) continue;
+    if (m.alignment) maxAlign = Math.max(maxAlign, m.alignment(ctx));
     const prev = momentDwell.get(m.id) ?? 0;
     if (calm && m.matches(ctx)) {
+      maxAlign = 1;
       const next = prev + dt;
       if (next >= 2.2) {
         capturedMoments.add(m.id);
         momentDwell.delete(m.id);
-        audio.updateMomentDwell(0);
+        audio.updateMomentDwell(0, 1);
         audio.playMomentCapture();
         momentFrameEl.style.setProperty('--dwell', '0');
         momentFrameEl.classList.remove('flash');
@@ -1268,7 +1333,65 @@ function checkMoments(dt: number) {
   }
   momentFocus += (maxProgress - momentFocus) * Math.min(1, dt * 4);
   momentFrameEl.style.setProperty('--dwell', maxProgress.toFixed(3));
-  audio.updateMomentDwell(maxProgress);
+  audio.updateMomentDwell(maxProgress, maxProgress > 0 ? 1 : maxAlign);
+}
+
+// ------------------------------------------------------------ Shrine Triangulation & Centroid Nexuses
+let activeTriangleId: string | null = null;
+const triLastChimed = new Map<string, number>();
+
+/** Activates Centroid Harmonic Nexus updrafts for completed △ domains and the Grand Hexagram Apex Spire. */
+function syncResonanceNexuses(announce: boolean) {
+  let newlyCompletedNotes: number[] | null = null;
+  for (const tri of RESONANCE_TRIANGLES) {
+    const [ia, ib, ic] = tri.verts;
+    const closed = towers[ia]?.activated && towers[ib]?.activated && towers[ic]?.activated;
+    if (!closed) continue;
+    const nexus = updrafts.find((u) => u.nexusTag === `tri:${tri.id}`);
+    if (nexus && !nexus.active) {
+      nexus.active = true;
+      if (announce) {
+        newlyCompletedNotes = [TOWER_NOTES[ia], TOWER_NOTES[ib], TOWER_NOTES[ic]];
+        sparkles.burst(new THREE.Vector3(nexus.x, nexus.base + 8, nexus.z), 48, '#ffe27a', 11, 0.7, 1.8, 0.5);
+      }
+    }
+  }
+  if (towers.every((t) => t.activated)) {
+    const apex = updrafts.find((u) => u.nexusTag === 'grand');
+    if (apex && !apex.active) {
+      apex.active = true;
+      if (announce) {
+        sparkles.burst(new THREE.Vector3(apex.x, apex.base + 12, apex.z), 90, '#ffe89c', 14, 0.85, 2.2, 0.2);
+      }
+    }
+  }
+  if (newlyCompletedNotes) {
+    window.setTimeout(() => audio.playTriangleTriad(newlyCompletedNotes!, false), 950);
+  }
+}
+
+/** Gently weaves a 3-note shrine triad when the explorer enters a closed resonance triangle domain. */
+function updateTriangleTriad() {
+  let insideId: string | null = null;
+  let insideVerts: readonly [number, number, number] | null = null;
+  for (const tri of RESONANCE_TRIANGLES) {
+    const [ia, ib, ic] = tri.verts;
+    if (!towers[ia]?.activated || !towers[ib]?.activated || !towers[ic]?.activated) continue;
+    const ta = towers[ia].def, tb = towers[ib].def, tc = towers[ic].def;
+    if (pointInTriangle(player.pos.x, player.pos.z, ta.x, ta.z, tb.x, tb.z, tc.x, tc.z)) {
+      insideId = tri.id;
+      insideVerts = tri.verts;
+      break;
+    }
+  }
+  if (insideId && insideId !== activeTriangleId && insideVerts) {
+    const last = triLastChimed.get(insideId) ?? -999;
+    if (elapsed - last > 24) {
+      triLastChimed.set(insideId, elapsed);
+      audio.playTriangleTriad(insideVerts.map((i) => TOWER_NOTES[i]), true);
+    }
+  }
+  activeTriangleId = insideId;
 }
 
 // ------------------------------------------------------------ Resonance & Aerial Vista
@@ -1294,6 +1417,7 @@ function activate(t: Tower) {
   gameMap.addReveal(t.def.x, t.def.z, REVEAL_RADIUS, 0);
   const u = updrafts.find((u) => u.towerIndex === t.index);
   if (u) u.active = true;
+  syncResonanceNexuses(true);
   player.staminaMax = staminaMaxFor();
   player.stamina = player.staminaMax;
   player.exhausted = false;
@@ -1681,17 +1805,18 @@ function updatePlayerFx(dt: number) {
     player.model.localToWorld(tipL); player.model.localToWorld(tipR);
     const isNearStall = player.aeroLoad > AERO_STALL_THRESHOLD - 0.16;
     const isSweet = player.aeroLoad >= AERO_SWEET_MIN && player.aeroLoad <= AERO_SWEET_MAX;
+    const isChord = player.chordTailwind > 0.18;
     const c = isNearStall
       ? '#ff6a33'
-      : (isSweet || player.ringBoostT > 0)
+      : (isSweet || player.ringBoostT > 0 || player.chordTailwind > 1.05)
         ? '#ffe27a'
-        : player.skimFactor > 0.18
-          ? '#b8f8ff'
+        : (player.skimFactor > 0.18 || isChord)
+          ? '#98f8ff'
           : player.diving
             ? '#ffffff'
             : '#e8fbff';
-    const sz = 0.22 + player.skimFactor * 0.18 + (isSweet || player.ringBoostT > 0 ? 0.12 : 0);
-    const life = player.skimFactor > 0.18 || isSweet ? 0.65 : 0.55;
+    const sz = 0.22 + player.skimFactor * 0.18 + (isSweet || player.ringBoostT > 0 || isChord ? 0.12 : 0);
+    const life = player.skimFactor > 0.18 || isSweet || isChord ? 0.65 : 0.55;
     sparkles.spawn(tipL.x, tipL.y, tipL.z, 0, 0.15, 0, c, sz, life);
     sparkles.spawn(tipR.x, tipR.y, tipR.z, 0, 0.15, 0, c, sz, life);
   }
@@ -1940,6 +2065,46 @@ const FAR_POS = new THREE.Vector3(0, -9999, 0);
 let camOverride: { pos: THREE.Vector3; look: THREE.Vector3 } | null = null;
 const titleBiomeWeights = new Float32Array([1, 0, 0, 0, 0, 0]);
 
+const camFwdV = new THREE.Vector3();
+const camRightV = new THREE.Vector3();
+const orbsCtx: OrbsPlayerContext = {
+  sprinting: false,
+  gliding: false,
+  diving: false,
+  speedXZ: 0,
+  camForward: camFwdV,
+  camRight: camRightV,
+  terrain,
+  onShyStartle: (x, y, z) => {
+    audio.playShyStartle();
+    const p = tmpV.set(x, y, z);
+    sparkles.burst(p, 18, '#ffb878', 5.5, 0.42, 0.7, 1.5);
+    spawnPickupRipple(p, '#ffb878', 3.0);
+  },
+  onEchoPing: (pan, proximity, x, y, z) => {
+    audio.playEchoPing(pan, proximity, currentBiome);
+    // Subtle acoustic air shimmer without giving away a stared-at orb
+    for (let k = 0; k < 4; k++) {
+      const a = (k / 4) * Math.PI * 2 + elapsed;
+      sparkles.spawn(
+        x + Math.cos(a) * 0.8, y, z + Math.sin(a) * 0.8,
+        Math.cos(a) * 1.4, 0.35, Math.sin(a) * 1.4,
+        '#78ffe8', 0.28, 0.6, 0, 0.8,
+      );
+    }
+  },
+};
+
+function getOrbsContext(): OrbsPlayerContext {
+  camera.getWorldDirection(camFwdV);
+  camRightV.crossVectors(camFwdV, camera.up).normalize();
+  orbsCtx.sprinting = player.sprinting;
+  orbsCtx.gliding = player.gliding;
+  orbsCtx.diving = player.diving;
+  orbsCtx.speedXZ = player.speedXZ;
+  return orbsCtx;
+}
+
 function frame() {
   const now = performance.now();
   const dt = Math.min((now - lastT) / 1000, 0.05);
@@ -1985,12 +2150,13 @@ function frame() {
       }
       if (input.map) openMap();
       updateRegionTracking(dt);
+      updateTriangleTriad();
       checkDiscovery(dt);
       checkMoments(dt);
       updatePoiFocus(dt);
 
       chest.set(player.pos.x, player.pos.y + 1.0, player.pos.z);
-      onOrbs(orbs.update(elapsed, dt, chest, true));
+      onOrbs(orbs.update(elapsed, dt, chest, true, getOrbsContext()));
       const courseProbe = introSwoop ? FAR_POS : chest;
       for (const c of courses) onCourse(c, c.update(elapsed, dt, courseProbe, sparkles));
       tickReplayableCourses();
@@ -2337,22 +2503,23 @@ if (import.meta.env.DEV) {
         gameMap.explore(player.pos.x, player.pos.z);
         chest.set(player.pos.x, player.pos.y + 1.0, player.pos.z);
         for (const c of courses) { const ev = c.update(elapsed, 1 / 60, chest, sparkles); if (ev) log.push(`${c.name}:${ev.type}${ev.index}`); }
-        const got = orbs.update(elapsed, 1 / 60, chest, true);
+        const got = orbs.update(elapsed, 1 / 60, chest, true, getOrbsContext());
         if (got.length) log.push(`orb${got.join(',')}`);
         checkDiscovery(1 / 60);
       }
       return { mode: player.mode, pos: player.pos.toArray().map((v) => +v.toFixed(2)), st: +player.stamina.toFixed(1), ex: player.exhausted, log };
     },
-    /** Deterministically step region tracking, POI focus, collectibles, compass, camera, and map view (dev testing only). */
+    /** Deterministically step region tracking, POI focus, moments, collectibles, compass, camera, and map view (dev testing only). */
     stepSystems: (n: number, dt = 1 / 60) => {
       for (let i = 0; i < n; i++) {
         elapsed += dt;
         if (state === 'play') {
           chest.set(player.pos.x, player.pos.y + 1.0, player.pos.z);
-          orbs.update(elapsed, dt, chest, false);
+          orbs.update(elapsed, dt, chest, false, getOrbsContext());
           const courseProbe = introSwoop ? FAR_POS : chest;
           for (const c of courses) onCourse(c, c.update(elapsed, dt, courseProbe, sparkles));
           updateRegionTracking(dt);
+          checkMoments(dt);
           updatePoiFocus(dt);
           updateCamera(dt);
           updateCompass();

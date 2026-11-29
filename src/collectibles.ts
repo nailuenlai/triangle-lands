@@ -15,9 +15,24 @@ import type { Particles } from './fx';
  *    rings sequentially when approached.
  */
 
+import { RESONANCE_TRIANGLES, GRAND_APEX } from './world-layout';
+
 export { findPeaks, type Spot, type Peak };
-export type OrbKind = 'trail' | 'peak' | 'sky' | 'cliff' | 'water' | 'field' | 'reward';
+export type OrbKind = 'trail' | 'peak' | 'sky' | 'cliff' | 'water' | 'field' | 'reward' | 'shy' | 'echo';
 export interface OrbDef { x: number; y: number; z: number; kind: OrbKind; }
+
+/** Optional live player/camera context enabling Shy (flee/curious) and Echo (stereo/peripheral) orb behaviors. */
+export interface OrbsPlayerContext {
+  sprinting: boolean;
+  gliding: boolean;
+  diving: boolean;
+  speedXZ: number;
+  camForward: THREE.Vector3;
+  camRight: THREE.Vector3;
+  terrain: Terrain;
+  onShyStartle?: (x: number, y: number, z: number) => void;
+  onEchoPing?: (pan: number, proximity: number, x: number, y: number, z: number) => void;
+}
 
 /** 3D distance (m) beyond which spirit orbs are completely hidden. */
 export const ORB_VISIBLE_FAR = 56;
@@ -52,21 +67,35 @@ function gradMag(terrain: Terrain, x: number, z: number): [number, number, numbe
 // ------------------------------------------------------------------ Updrafts
 export class Updraft {
   readonly group = new THREE.Group();
-  readonly r = 4.6;
+  readonly r: number;
+  readonly nexusTag: string;
+  readonly golden: boolean;
   active: boolean;
   private grow: number;
   private mat: THREE.ShaderMaterial;
   private spawnAcc = 0;
 
-  constructor(public x: number, public z: number, public base: number, public top: number, active: boolean, public towerIndex = -1) {
+  constructor(
+    public x: number,
+    public z: number,
+    public base: number,
+    public top: number,
+    active: boolean,
+    public towerIndex = -1,
+    opts?: { radius?: number; nexusTag?: string; golden?: boolean },
+  ) {
+    this.r = opts?.radius ?? 4.6;
+    this.nexusTag = opts?.nexusTag ?? '';
+    this.golden = opts?.golden ?? false;
     this.active = active;
     this.grow = active ? 1 : 0;
     const h = top - base;
     const geo = new THREE.CylinderGeometry(this.r * 0.85, this.r * 1.1, h, 20, 1, true);
     geo.translate(0, h / 2, 0);
+    const tint = this.golden ? new THREE.Color('#ffe8a6') : new THREE.Color(0.85, 0.97, 1.0);
     this.mat = new THREE.ShaderMaterial({
       transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide,
-      uniforms: { time: { value: 0 }, fade: { value: this.grow } },
+      uniforms: { time: { value: 0 }, fade: { value: this.grow }, tint: { value: tint } },
       vertexShader: /* glsl */ `
         varying vec2 vUv; varying float vF;
         void main() {
@@ -81,7 +110,7 @@ export class Updraft {
           gl_Position = projectionMatrix * mv;
         }`,
       fragmentShader: /* glsl */ `
-        uniform float time; uniform float fade;
+        uniform float time; uniform float fade; uniform vec3 tint;
         varying vec2 vUv; varying float vF;
         void main() {
           float band = fract(vUv.x * 7.0 + vUv.y * 2.5 - time * 0.12);
@@ -90,7 +119,7 @@ export class Updraft {
           float vTop = clamp(1.0 - vUv.y, 0.0, 1.0);
           float vfade = smoothstep(0.0, 0.08, vUv.y) * (vTop > 1e-6 ? pow(vTop, 1.4) : 0.0);
           float a = (line * flow * 0.55 + vF * 0.12) * vfade * fade;
-          gl_FragColor = vec4(vec3(0.85, 0.97, 1.0) * a, a);
+          gl_FragColor = vec4(tint * a, a);
           #include <tonemapping_fragment>
           #include <colorspace_fragment>
         }`,
@@ -773,6 +802,10 @@ export class Orbs {
   readonly hidden: boolean[];
   /** Current 0..1 proximity visibility factor per orb (0 beyond ORB_VISIBLE_FAR). */
   readonly visibility: Float32Array;
+  /** Per-orb flee/respawn timer for 'shy' orbs (>0 fleeing, <0 hiding before calm return). */
+  readonly shyState: Float32Array;
+  private shyCuriosity: Float32Array;
+  private echoPingT: Float32Array;
   private inst: THREE.InstancedMesh;
   private glow: THREE.Points;
   private glowPos: Float32Array;
@@ -781,6 +814,10 @@ export class Orbs {
   private magnet: Uint8Array;
   private readonly coreBaseCol = new THREE.Color('#fff2a6').multiplyScalar(1.95);
   private readonly glowBaseCol = new THREE.Color('#ffcf55').multiplyScalar(1.25);
+  private readonly shyCoreCol = new THREE.Color('#ffb878').multiplyScalar(1.85);
+  private readonly shyGlowCol = new THREE.Color('#ff8e52').multiplyScalar(1.2);
+  private readonly echoCoreCol = new THREE.Color('#78ffe8').multiplyScalar(1.9);
+  private readonly echoGlowCol = new THREE.Color('#42e8d4').multiplyScalar(1.25);
   private readonly tmpCol = new THREE.Color();
   private readonly m = new THREE.Matrix4();
   private readonly q = new THREE.Quaternion();
@@ -794,9 +831,15 @@ export class Orbs {
     this.collected = new Array(n).fill(false);
     this.hidden = defs.map((d) => d.kind === 'reward');
     this.visibility = new Float32Array(n);
+    this.shyState = new Float32Array(n);
+    this.shyCuriosity = new Float32Array(n);
+    this.echoPingT = new Float32Array(n);
     this.live = new Float32Array(n * 3);
     this.magnet = new Uint8Array(n);
-    defs.forEach((d, i) => { this.live[i * 3] = d.x; this.live[i * 3 + 1] = d.y; this.live[i * 3 + 2] = d.z; });
+    defs.forEach((d, i) => {
+      this.live[i * 3] = d.x; this.live[i * 3 + 1] = d.y; this.live[i * 3 + 2] = d.z;
+      this.echoPingT[i] = (i * 0.37) % 1.25;
+    });
 
     const geo = new THREE.TetrahedronGeometry(0.42, 0);
     const mat = new THREE.MeshBasicMaterial({
@@ -805,7 +848,7 @@ export class Orbs {
     });
     this.inst = new THREE.InstancedMesh(geo, mat, n);
     this.inst.frustumCulled = false;
-    for (let i = 0; i < n; i++) this.inst.setColorAt(i, this.coreBaseCol);
+    for (let i = 0; i < n; i++) this.inst.setColorAt(i, this.coreColorFor(defs[i].kind));
 
     this.glowPos = new Float32Array(n * 3);
     this.glowCol = new Float32Array(n * 3);
@@ -827,12 +870,31 @@ export class Orbs {
     this.group.add(this.inst, this.glow);
   }
 
+  private coreColorFor(kind: OrbKind): THREE.Color {
+    if (kind === 'shy') return this.shyCoreCol;
+    if (kind === 'echo') return this.echoCoreCol;
+    return this.coreBaseCol;
+  }
+
+  private glowColorFor(kind: OrbKind): THREE.Color {
+    if (kind === 'shy') return this.shyGlowCol;
+    if (kind === 'echo') return this.echoGlowCol;
+    return this.glowBaseCol;
+  }
+
   get total() { return this.defs.length; }
   get count() { return this.collected.filter(Boolean).length; }
+
+  /** Live world coordinates of orb i (reflects shy fleeing / magnetic pull). */
+  getLivePos(i: number, out = new THREE.Vector3()): THREE.Vector3 {
+    return out.set(this.live[i * 3], this.live[i * 3 + 1], this.live[i * 3 + 2]);
+  }
 
   setCollected(i: number, v: boolean) {
     this.collected[i] = v;
     this.magnet[i] = 0;
+    this.shyState[i] = 0;
+    this.shyCuriosity[i] = 0;
     const d = this.defs[i];
     this.live[i * 3] = d.x; this.live[i * 3 + 1] = d.y; this.live[i * 3 + 2] = d.z;
   }
@@ -841,29 +903,105 @@ export class Orbs {
   hide(i: number) { this.hidden[i] = true; }
 
   /** Returns indices collected this frame. */
-  update(t: number, dt: number, chest: THREE.Vector3, active: boolean): number[] {
+  update(t: number, dt: number, chest: THREE.Vector3, active: boolean, ctx?: OrbsPlayerContext): number[] {
     const got: number[] = [];
     for (let i = 0; i < this.defs.length; i++) {
+      const def = this.defs[i];
       const off = this.collected[i] || this.hidden[i];
       let x = this.live[i * 3], y = this.live[i * 3 + 1], z = this.live[i * 3 + 2];
-      const dx = chest.x - x, dy = chest.y - y, dz = chest.z - z;
-      const d = Math.hypot(dx, dy, dz);
-      if (!off && active) {
-        if (d < 5.2) this.magnet[i] = 1;
+      let dx = chest.x - x, dy = chest.y - y, dz = chest.z - z;
+      let d = Math.hypot(dx, dy, dz);
+      let staredSuppress = false;
+      let shyVanished = false;
+
+      // 1. Shy Orbs: flee from noisy sprinting/diving; hop curiously when player stands still or glides silently
+      if (!off && def.kind === 'shy' && ctx) {
+        if (this.shyState[i] < 0) {
+          this.shyState[i] = Math.min(0, this.shyState[i] + dt);
+          shyVanished = this.shyState[i] < 0;
+          if (!shyVanished) {
+            x = def.x; y = def.y; z = def.z;
+            this.live[i * 3] = x; this.live[i * 3 + 1] = y; this.live[i * 3 + 2] = z;
+          }
+        } else {
+          const noisy = ctx.sprinting || ctx.diving || (!ctx.gliding && ctx.speedXZ > 10.5);
+          if (active && noisy && d < 16 && !this.magnet[i]) {
+            if (this.shyState[i] <= 0) ctx.onShyStartle?.(x, y, z);
+            this.shyState[i] = Math.max(this.shyState[i], 0.01) + dt;
+            this.shyCuriosity[i] = 0;
+            const awayLen = Math.max(0.01, Math.hypot(x - chest.x, z - chest.z));
+            const ax = (x - chest.x) / awayLen;
+            const az = (z - chest.z) / awayLen;
+            x += ax * 15.5 * dt;
+            z += az * 15.5 * dt;
+            const rLim = HALF - 18;
+            const rr = Math.hypot(x, z);
+            if (rr > rLim) { x *= rLim / rr; z *= rLim / rr; }
+            y = Math.max(ctx.terrain.height(x, z), WATER_LEVEL) + 1.15;
+            this.live[i * 3] = x; this.live[i * 3 + 1] = y; this.live[i * 3 + 2] = z;
+            const fleeDist = Math.hypot(x - def.x, z - def.z);
+            if (fleeDist > 26 || this.shyState[i] > 2.4) {
+              this.shyState[i] = -4.5;
+              shyVanished = true;
+            }
+          } else if (this.shyState[i] > 0) {
+            // Calm down and drift gently back home
+            this.shyState[i] = Math.max(0, this.shyState[i] - dt * 1.4);
+            const k = Math.min(1, dt * 1.8);
+            x += (def.x - x) * k;
+            z += (def.z - z) * k;
+            y = Math.max(ctx.terrain.height(x, z), WATER_LEVEL) + 1.15;
+            this.live[i * 3] = x; this.live[i * 3 + 1] = y; this.live[i * 3 + 2] = z;
+          } else if (active && d < 11.5 && ctx.speedXZ < 1.25 && !ctx.sprinting) {
+            // Curiosity draw: standing calm coaxes the shy orb straight into the explorer's arms
+            this.shyCuriosity[i] += dt;
+            if (this.shyCuriosity[i] >= 1.15) this.magnet[i] = 1;
+          } else {
+            this.shyCuriosity[i] = Math.max(0, this.shyCuriosity[i] - dt * 0.8);
+          }
+          dx = chest.x - x; dy = chest.y - y; dz = chest.z - z;
+          d = Math.hypot(dx, dy, dz);
+        }
+      }
+
+      // 2. Echo Orbs: invisible & ungrabbable when stared dead-center; locate via stereo harmonic ping & catch peripherally
+      if (!off && def.kind === 'echo' && ctx && d < ORB_VISIBLE_FAR) {
+        const invD = 1 / Math.max(0.001, d);
+        const toX = (x - chest.x) * invD;
+        const toY = (y - chest.y) * invD;
+        const toZ = (z - chest.z) * invD;
+        const lookDot = toX * ctx.camForward.x + toY * ctx.camForward.y + toZ * ctx.camForward.z;
+        staredSuppress = lookDot > 0.89;
+        this.echoPingT[i] -= dt;
+        if (active && this.echoPingT[i] <= 0) {
+          this.echoPingT[i] = 1.25;
+          const pan = toX * ctx.camRight.x + toY * ctx.camRight.y + toZ * ctx.camRight.z;
+          const prox = smoothstep(ORB_VISIBLE_FAR, 6, d);
+          ctx.onEchoPing?.(pan, prox, x, y, z);
+        }
+      }
+
+      if (!off && active && !shyVanished) {
+        const canGrab = !staredSuppress && !(def.kind === 'shy' && this.shyState[i] > 0.05);
+        if (canGrab && d < 5.2) this.magnet[i] = 1;
+        if (staredSuppress) this.magnet[i] = 0;
         if (this.magnet[i]) {
           const sp = Math.min(1, dt * 9);
           x += dx * sp; y += dy * sp; z += dz * sp;
           this.live[i * 3] = x; this.live[i * 3 + 1] = y; this.live[i * 3 + 2] = z;
         }
-        if (d < 1.3) { this.collected[i] = true; got.push(i); }
+        if (canGrab && d < 1.3) { this.collected[i] = true; got.push(i); }
       }
-      const hiddenNow = this.collected[i] || this.hidden[i];
-      const vis = hiddenNow ? 0 : (this.magnet[i] ? 1 : smoothstep(ORB_VISIBLE_FAR, ORB_VISIBLE_NEAR, d));
+
+      const hiddenNow = this.collected[i] || this.hidden[i] || shyVanished;
+      let vis = hiddenNow ? 0 : (this.magnet[i] ? 1 : smoothstep(ORB_VISIBLE_FAR, ORB_VISIBLE_NEAR, d));
+      if (staredSuppress) vis *= 0.08;
       this.visibility[i] = vis;
 
-      const bob = this.magnet[i] ? 0 : Math.sin(t * 2 + i * 1.7) * 0.22;
-      this.v.set(x, y + bob, z);
-      this.e.set(t * 0.9 + i, t * 1.7 + i, 0);
+      const jitter = def.kind === 'shy' && this.shyState[i] > 0 ? Math.sin(t * 28 + i) * 0.14 : 0;
+      const bob = this.magnet[i] ? 0 : Math.sin(t * (def.kind === 'shy' ? 3.4 : 2) + i * 1.7) * 0.22;
+      this.v.set(x + jitter, y + bob, z);
+      this.e.set(t * 0.9 + i, t * (def.kind === 'echo' ? 2.6 : 1.7) + i, 0);
       this.q.setFromEuler(this.e);
       const visible = vis > 0.002;
       const sc = visible ? (0.22 + 0.78 * vis) * (1 + Math.sin(t * 4 + i) * 0.08) : 0;
@@ -872,15 +1010,17 @@ export class Orbs {
       this.inst.setMatrixAt(i, this.m);
 
       if (visible) {
-        this.tmpCol.copy(this.coreBaseCol).multiplyScalar(0.22 + 0.78 * vis);
+        const baseCore = this.coreColorFor(def.kind);
+        const baseGlow = this.glowColorFor(def.kind);
+        this.tmpCol.copy(baseCore).multiplyScalar(0.22 + 0.78 * vis);
         this.inst.setColorAt(i, this.tmpCol);
         const gv = vis * vis;
-        this.glowPos[i * 3] = x;
+        this.glowPos[i * 3] = x + jitter;
         this.glowPos[i * 3 + 1] = y + bob;
         this.glowPos[i * 3 + 2] = z;
-        this.glowCol[i * 3] = this.glowBaseCol.r * gv;
-        this.glowCol[i * 3 + 1] = this.glowBaseCol.g * gv;
-        this.glowCol[i * 3 + 2] = this.glowBaseCol.b * gv;
+        this.glowCol[i * 3] = baseGlow.r * gv;
+        this.glowCol[i * 3 + 1] = baseGlow.g * gv;
+        this.glowCol[i * 3 + 2] = baseGlow.b * gv;
       } else {
         this.tmpCol.setRGB(0, 0, 0);
         this.inst.setColorAt(i, this.tmpCol);
@@ -952,8 +1092,27 @@ export function createWilds(terrain: Terrain, towers: (Spot & { base: number })[
     updrafts.push(new Updraft(x, z, h, Math.max(h + 40, tall.h + 12), true));
     natural++;
   }
-  // Sky orbs ride on top of every updraft
+  // Sky orbs ride on top of every shrine/natural updraft
   for (const u of updrafts) defs.push({ x: u.x, y: u.top - 3, z: u.z, kind: 'sky' });
+
+  // 3b. Dormant Centroid Harmonic Nexus updrafts (awaken when all 3 enclosing shrines resonate)
+  for (const tri of RESONANCE_TRIANGLES) {
+    const base = Math.max(terrain.height(tri.cx, tri.cz), WATER_LEVEL);
+    updrafts.push(new Updraft(tri.cx, tri.cz, base, base + 68, false, -1, {
+      radius: 5.8,
+      nexusTag: `tri:${tri.id}`,
+      golden: true,
+    }));
+  }
+  // 3c. Dormant Grand Hexagram Apex Sky Spire (awakens when all 6 shrines resonate)
+  {
+    const base = Math.max(terrain.height(GRAND_APEX.x, GRAND_APEX.z), WATER_LEVEL);
+    updrafts.push(new Updraft(GRAND_APEX.x, GRAND_APEX.z, base, base + 135, false, -1, {
+      radius: 7.4,
+      nexusTag: 'grand',
+      golden: true,
+    }));
+  }
 
   // 4. Cliff-face orbs (grab them mid-climb)
   let cliffs = 0;
@@ -985,8 +1144,9 @@ export function createWilds(terrain: Terrain, towers: (Spot & { base: number })[
     lakes++;
   }
 
-  // 6. Meadow / forest orbs
+  // 6. Meadow / forest orbs (8 distant ones become Shy fleeing/curious spirit orbs)
   let fields = 0;
+  let shys = 0;
   for (let k = 0; k < 12000 && fields < 22; k++) {
     const x = (rand() - 0.5) * ISLAND_R * 2, z = (rand() - 0.5) * ISLAND_R * 2;
     if (Math.hypot(x, z) > ISLAND_R) continue;
@@ -995,8 +1155,23 @@ export function createWilds(terrain: Terrain, towers: (Spot & { base: number })[
     if (terrain.flatness(x, z) < 0.8) continue;
     if (!farFromOrbs(x, z, 34) || !farFromTowers(x, z, 14)) continue;
     if (Math.hypot(x - start.x, z - start.z) < 20) continue;
-    defs.push({ x, y: h + 1.1, z, kind: 'field' });
+    const isShy = shys < 8 && Math.hypot(x - start.x, z - start.z) > 65;
+    if (isShy) shys++;
+    defs.push({ x, y: h + 1.1, z, kind: isShy ? 'shy' : 'field' });
     fields++;
+  }
+
+  // 6b. Acoustic Echo Orbs tucked into Mistwood, Karst lagoons, and Maple Lake (all >80m from start)
+  const echoSpots: [number, number][] = [
+    [-92, 142],  // Mistwood grove
+    [-142, 118], // Deep Mistwood fog
+    [-162, -22], // West Karst pillars
+    [-128, -96], // North Karst mist
+    [118, 112],  // South Maple Lake shore
+  ];
+  for (const [ex, ez] of echoSpots) {
+    const eh = Math.max(terrain.height(ex, ez), WATER_LEVEL);
+    defs.push({ x: ex, y: eh + 1.35, z: ez, kind: 'echo' });
   }
 
   // 7. Wind trials: ring courses gliding down from summits

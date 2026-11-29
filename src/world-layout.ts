@@ -136,3 +136,109 @@ export const ISLAND_FLATS: Flatten[] = [
 export function createIslandTerrain(): Terrain {
   return new Terrain(ISLAND_FLATS);
 }
+
+/** Musical pitch (Hz, D Lydian / pentatonic) assigned to each of the 6 shrines for triad synthesis. */
+export const TOWER_NOTES: readonly number[] = [
+  293.66, // 0: 初始之碑 (D4)
+  369.99, // 1: 西嶺之碑 (F#4)
+  440.00, // 2: 東崖之碑 (A4)
+  493.88, // 3: 南湖之碑 (B4)
+  554.37, // 4: 霧林之碑 (C#5)
+  659.25, // 5: 北境之碑 (E5)
+];
+
+export interface ResonanceChordDef {
+  id: string;
+  a: number;
+  b: number;
+  /** Optional Wonder ID that lies along this chord and amplifies it into a Golden Chord when discovered. */
+  wonderId?: string;
+}
+
+/** Planar ley-line chords connecting adjacent shrines across the island. */
+export const RESONANCE_CHORDS: readonly ResonanceChordDef[] = [
+  { id: '0-1', a: 0, b: 1, wonderId: 'arch' },
+  { id: '0-2', a: 0, b: 2 },
+  { id: '0-3', a: 0, b: 3 },
+  { id: '0-4', a: 0, b: 4, wonderId: 'sakura' },
+  { id: '0-5', a: 0, b: 5 },
+  { id: '1-5', a: 1, b: 5 },
+  { id: '2-5', a: 2, b: 5, wonderId: 'ice_spire' },
+  { id: '1-4', a: 1, b: 4, wonderId: 'spirittree' },
+  { id: '2-3', a: 2, b: 3, wonderId: 'bones' },
+  { id: '3-4', a: 3, b: 4, wonderId: 'gate' },
+];
+
+export interface ResonanceTriangleDef {
+  id: string;
+  verts: readonly [number, number, number];
+  /** Geometric centroid (G = (A+B+C)/3) where the Harmonic Nexus updraft awakens. */
+  cx: number;
+  cz: number;
+}
+
+function makeTriangle(id: string, verts: readonly [number, number, number]): ResonanceTriangleDef {
+  const a = TOWER_DEFS[verts[0]];
+  const b = TOWER_DEFS[verts[1]];
+  const c = TOWER_DEFS[verts[2]];
+  return {
+    id,
+    verts,
+    cx: (a.x + b.x + c.x) / 3,
+    cz: (a.z + b.z + c.z) / 3,
+  };
+}
+
+/** Five regional resonance triangles radiating around the central Initial Shrine. */
+export const RESONANCE_TRIANGLES: readonly ResonanceTriangleDef[] = [
+  makeTriangle('nw', [0, 1, 5]),
+  makeTriangle('ne', [0, 2, 5]),
+  makeTriangle('sw', [0, 1, 4]),
+  makeTriangle('se', [0, 2, 3]),
+  makeTriangle('s', [0, 3, 4]),
+];
+
+/** Twin macro triangles illuminated across the island when all 6 shrines resonate. */
+export const GRAND_TRIANGLES: readonly (readonly [number, number, number])[] = [
+  [0, 2, 4],
+  [1, 3, 5],
+];
+
+/** Center of the twin grand triangles where the endgame Apex Sky Spire awakens. */
+export const GRAND_APEX = {
+  x: (TOWER_DEFS.reduce((s, d) => s + d.x, 0)) / TOWER_DEFS.length,
+  z: (TOWER_DEFS.reduce((s, d) => s + d.z, 0)) / TOWER_DEFS.length,
+};
+
+/** Pure 2D point-in-triangle test using barycentric sign orientation. */
+export function pointInTriangle(
+  px: number, pz: number,
+  ax: number, az: number,
+  bx: number, bz: number,
+  cx: number, cz: number,
+): boolean {
+  const d1 = (px - bx) * (az - bz) - (ax - bx) * (pz - bz);
+  const d2 = (px - cx) * (bz - cz) - (bx - cx) * (pz - cz);
+  const d3 = (px - ax) * (cz - az) - (cx - ax) * (pz - az);
+  const hasNeg = d1 < 0 || d2 < 0 || d3 < 0;
+  const hasPos = d1 > 0 || d2 > 0 || d3 > 0;
+  return !(hasNeg && hasPos);
+}
+
+/** Shortest 2D distance from point (px, pz) to segment AB, plus clamped projection t in [0, 1]. */
+export function pointToSegment2D(
+  px: number, pz: number,
+  ax: number, az: number,
+  bx: number, bz: number,
+): { dist: number; t: number; dirX: number; dirZ: number } {
+  const abx = bx - ax;
+  const abz = bz - az;
+  const lenSq = abx * abx + abz * abz;
+  if (lenSq < 1e-6) return { dist: Math.hypot(px - ax, pz - az), t: 0, dirX: 0, dirZ: 1 };
+  const t = Math.max(0, Math.min(1, ((px - ax) * abx + (pz - az) * abz) / lenSq));
+  const cx = ax + abx * t;
+  const cz = az + abz * t;
+  const len = Math.sqrt(lenSq);
+  return { dist: Math.hypot(px - cx, pz - cz), t, dirX: abx / len, dirZ: abz / len };
+}
+

@@ -1,6 +1,12 @@
 import { Terrain, HALF, WORLD_SIZE, WATER_LEVEL } from './terrain';
 import { mulberry32, Simplex2 } from './noise';
 import { EXPLORE_RADIUS, type Tower } from './world';
+import {
+  RESONANCE_CHORDS,
+  RESONANCE_TRIANGLES,
+  GRAND_TRIANGLES,
+  GRAND_APEX,
+} from './world-layout';
 import { BIOMES, BIOME_COUNT, sampleBiomeWeights } from './biomes';
 import type { Wonder } from './landmarks';
 
@@ -685,6 +691,9 @@ export class GameMap {
     // 5. Cartographic border, vignette, and compass rose anchored in screen space
     ctx.drawImage(this.frameOverlay, 0, 0, size, size);
 
+    // 5b. Wordless geometric shrine triangulation (active chords, closed △ domains, medians & centroid ▽ seals)
+    this.drawTriangulation(ctx, towers, wonders, size, time, mu);
+
     // 6. Subtle resonated shrine triangles
     ctx.save();
     for (const t of towers) {
@@ -751,6 +760,123 @@ export class GameMap {
         this.drawPlayerMarker(ctx, px, py, playerPose.facing, playerPose.camYaw, time, mu);
       }
     }
+  }
+
+  /** Draws resonated shrine chords, Wonder-gilded chords, closed △ domains, dashed medians & centroid ▽ seals. */
+  private drawTriangulation(
+    ctx: CanvasRenderingContext2D,
+    towers: Tower[],
+    wonders: Wonder[],
+    size: number,
+    time: number,
+    mu: number,
+  ) {
+    if (towers.length < 6) return;
+    const discoveredWonders = new Set<string>();
+    for (const w of wonders) if (w.discovered) discoveredWonders.add(w.def.id);
+
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    // 1. Closed regional △ domains: soft luminous wash + dashed medians + pulsing ▽ centroid seal
+    for (const tri of RESONANCE_TRIANGLES) {
+      const [ia, ib, ic] = tri.verts;
+      if (!towers[ia]?.activated || !towers[ib]?.activated || !towers[ic]?.activated) continue;
+      const [ax, ay] = this.worldToCanvas(towers[ia].def.x, towers[ia].def.z, size);
+      const [bx, by] = this.worldToCanvas(towers[ib].def.x, towers[ib].def.z, size);
+      const [cx, cy] = this.worldToCanvas(towers[ic].def.x, towers[ic].def.z, size);
+      const [gx, gy] = this.worldToCanvas(tri.cx, tri.cz, size);
+
+      ctx.fillStyle = 'rgba(84, 198, 212, 0.11)';
+      ctx.beginPath();
+      ctx.moveTo(ax, ay);
+      ctx.lineTo(bx, by);
+      ctx.lineTo(cx, cy);
+      ctx.closePath();
+      ctx.fill();
+
+      // Delicate dashed medians converging at the Centroid Nexus
+      ctx.save();
+      ctx.setLineDash([1.1 * mu, 1.4 * mu]);
+      ctx.strokeStyle = 'rgba(214, 166, 68, 0.44)';
+      ctx.lineWidth = Math.max(0.8, 0.18 * mu);
+      ctx.beginPath();
+      ctx.moveTo(ax, ay); ctx.lineTo(gx, gy);
+      ctx.moveTo(bx, by); ctx.lineTo(gx, gy);
+      ctx.moveTo(cx, cy); ctx.lineTo(gx, gy);
+      ctx.stroke();
+      ctx.restore();
+
+      // Glowing inverted-triangle ▽ centroid seal marking the awakened Harmonic Nexus updraft
+      const pulse = 0.88 + 0.12 * Math.sin(time * 2.6 + ia + ib + ic);
+      const r = 1.05 * mu * pulse;
+      ctx.fillStyle = 'rgba(245, 206, 108, 0.82)';
+      ctx.strokeStyle = 'rgba(46, 98, 110, 0.85)';
+      ctx.lineWidth = Math.max(0.9, 0.22 * mu);
+      ctx.beginPath();
+      ctx.moveTo(gx, gy + r * 1.1);
+      ctx.lineTo(gx + r * 0.96, gy - r * 0.72);
+      ctx.lineTo(gx - r * 0.96, gy - r * 0.72);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    // 2. Active ley-line chords connecting resonated shrines (gilded when their Wonder is discovered)
+    for (const chord of RESONANCE_CHORDS) {
+      const ta = towers[chord.a];
+      const tb = towers[chord.b];
+      if (!ta?.activated || !tb?.activated) continue;
+      const [ax, ay] = this.worldToCanvas(ta.def.x, ta.def.z, size);
+      const [bx, by] = this.worldToCanvas(tb.def.x, tb.def.z, size);
+      const gilded = !!chord.wonderId && discoveredWonders.has(chord.wonderId);
+      ctx.strokeStyle = gilded ? 'rgba(222, 168, 54, 0.84)' : 'rgba(54, 174, 192, 0.68)';
+      ctx.lineWidth = Math.max(1.1, (gilded ? 0.36 : 0.26) * mu);
+      ctx.beginPath();
+      ctx.moveTo(ax, ay);
+      ctx.lineTo(bx, by);
+      ctx.stroke();
+    }
+
+    // 3. Grand Hexagram Ascension when all 6 shrines are resonated
+    if (towers.every((t) => t.activated)) {
+      ctx.save();
+      ctx.setLineDash([1.6 * mu, 1.2 * mu]);
+      ctx.strokeStyle = 'rgba(232, 182, 66, 0.62)';
+      ctx.lineWidth = Math.max(1.1, 0.28 * mu);
+      for (const [ia, ib, ic] of GRAND_TRIANGLES) {
+        const [ax, ay] = this.worldToCanvas(towers[ia].def.x, towers[ia].def.z, size);
+        const [bx, by] = this.worldToCanvas(towers[ib].def.x, towers[ib].def.z, size);
+        const [cx, cy] = this.worldToCanvas(towers[ic].def.x, towers[ic].def.z, size);
+        ctx.beginPath();
+        ctx.moveTo(ax, ay);
+        ctx.lineTo(bx, by);
+        ctx.lineTo(cx, cy);
+        ctx.closePath();
+        ctx.stroke();
+      }
+      ctx.restore();
+
+      const [gx, gy] = this.worldToCanvas(GRAND_APEX.x, GRAND_APEX.z, size);
+      const pulse = 0.9 + 0.14 * Math.sin(time * 3.1);
+      const r = 1.55 * mu * pulse;
+      ctx.strokeStyle = 'rgba(246, 206, 98, 0.95)';
+      ctx.fillStyle = 'rgba(255, 240, 178, 0.55)';
+      ctx.lineWidth = Math.max(1.1, 0.26 * mu);
+      // Intersecting △ and ▽ hexagram apex seal
+      for (const flip of [1, -1]) {
+        ctx.beginPath();
+        ctx.moveTo(gx, gy - r * flip);
+        ctx.lineTo(gx + r * 0.88, gy + r * 0.52 * flip);
+        ctx.lineTo(gx - r * 0.88, gy + r * 0.52 * flip);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+      }
+    }
+
+    ctx.restore();
   }
 
   /** Draws the explorer's live position, camera sight cone, and facing arrowhead. */

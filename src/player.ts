@@ -9,6 +9,8 @@ export interface WorldQuery {
   updraft(x: number, y: number, z: number): number;
   /** Optional surface gradient, arête convexity, and biome snow/canyon weights. */
   surface?(x: number, z: number, facingX: number, facingZ: number, out?: SurfaceProfile): SurfaceProfile;
+  /** Optional 0..1.5 ley-line tailwind corridor strength along resonated shrine chords; writes chord unit XZ into out. */
+  tailwind?(x: number, y: number, z: number, out: THREE.Vector2): number;
 }
 
 export type Mode = 'ground' | 'air' | 'glide' | 'climb' | 'swim';
@@ -139,6 +141,10 @@ export class Player {
   skipCount = 0;
   /** Remaining duration (s) of dive-thread wind ring boost. */
   ringBoostT = 0;
+  /** 0..1.5 active ley-line chord tailwind strength while gliding along resonated shrine chords. */
+  chordTailwind = 0;
+
+  private readonly tmpTailwind = new THREE.Vector2();
 
   private regenDelay = 0;
   private airTime = 0;
@@ -326,6 +332,7 @@ export class Player {
     this.zoomBoostT = 0;
     this.skimFactor = 0;
     this.ringBoostT = 0;
+    this.chordTailwind = 0;
     this.surfKind = 'none';
     this.prevSurfSlope = 0;
     this.areteActive = false;
@@ -408,6 +415,7 @@ export class Player {
     const nx = mag > 1e-4 ? dx / mag : 0, nz = mag > 1e-4 ? dz / mag : 0;
     this.sprinting = false;
     this.diving = false;
+    this.chordTailwind = 0;
     this.lastFacing = this.facing;
 
     if (this.stallT > 0) this.stallT = Math.max(0, this.stallT - dt);
@@ -781,7 +789,18 @@ export class Player {
           this.aeroLoad = Math.max(0, this.aeroLoad - AERO_DECAY_RATE * dt);
         }
 
-        const skimSp = GLIDE_SPEED + (SKIM_TARGET_SPEED - GLIDE_SPEED) * this.skimFactor;
+        // Ley-line tailwind corridor along resonated shrine chords (bidirectional along chord axis)
+        let chordBoost = 0;
+        if (world.tailwind) {
+          const rawTw = world.tailwind(this.pos.x, this.pos.y, this.pos.z, this.tmpTailwind);
+          if (rawTw > 0.01) {
+            const align = Math.abs(fx * this.tmpTailwind.x + fz * this.tmpTailwind.y);
+            chordBoost = rawTw * smoothstep(0.35, 0.85, align);
+          }
+        }
+        this.chordTailwind = chordBoost;
+
+        const skimSp = GLIDE_SPEED + (SKIM_TARGET_SPEED - GLIDE_SPEED) * this.skimFactor + chordBoost * 5.8;
         const desiredSp = curSp < skimSp
           ? curSp + (skimSp - curSp) * Math.min(1, dt * 3.2)
           : curSp - (curSp - skimSp) * Math.min(1, dt * GLIDE_DRAG);
@@ -793,6 +812,7 @@ export class Player {
         const up = world.updraft(this.pos.x, this.pos.y, this.pos.z);
         let targetVy = -GLIDE_SINK;
         if (this.skimFactor > 0.1) targetVy = -0.35 + this.skimFactor * 0.65;
+        if (chordBoost > 0.2) targetVy = Math.max(targetVy, -1.25);
         if (this.ringBoostT > 0) targetVy = Math.max(targetVy, 2.2);
         if (up > 0.01) targetVy = Math.max(targetVy, UPDRAFT_RISE * up);
 
@@ -802,12 +822,12 @@ export class Player {
           this.vel.y += (targetVy - this.vel.y) * Math.min(1, dt * (up > 0.01 ? 2.5 : 3.4));
         }
 
-        // Ground-effect skimming is stamina-free and actively regenerates stamina
+        // Ground-effect skimming is stamina-free and actively regenerates stamina; chords halve glide cost
         if (this.skimFactor > 0.2) {
           if (!this.exhausted) {
             this.stamina = Math.min(this.staminaMax, this.stamina + SKIM_STAMINA_REGEN * this.skimFactor * dt);
           }
-        } else if (!this.spend(COST_GLIDE * dt)) {
+        } else if (!this.spend(COST_GLIDE * (1 - Math.min(0.6, chordBoost * 0.45)) * dt)) {
           this.toAir(this.vel.y);
         }
 

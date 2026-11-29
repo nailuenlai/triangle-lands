@@ -709,15 +709,21 @@ export class NatureAudio {
 
   playUpdraft() { this.noiseBurst('bandpass', 300, 1400, 0.8, 0.07, 0.9, 0.25); }
 
-  /** Gently swells a serene harmonic fifth while dwelling inside a Temporal Moment (0..1). */
-  updateMomentDwell(progress: number) {
+  /**
+   * Gently swells a serene harmonic fifth while dwelling inside a Temporal Moment (0..1).
+   * Optional alignment (0..1) detunes the fifth when off-axis and locks into pure resonance as you align.
+   */
+  updateMomentDwell(progress: number, alignment = 1) {
     if (!this.ctx || !this.momentGain) return;
     const now = this.ctx.currentTime;
     const p = this._muted || this.ctx.state !== 'running' ? 0 : Math.max(0, Math.min(1, progress));
-    const vol = p * p * 0.028;
+    const a = Math.max(0, Math.min(1, alignment));
+    const audible = Math.max(p, a > 0.25 ? (a - 0.25) * 0.45 : 0);
+    const vol = this._muted || this.ctx.state !== 'running' ? 0 : audible * audible * 0.028;
+    const detuneHz = (1 - a) * 16.5;
     this.momentGain.gain.setTargetAtTime(vol, now, 0.14);
-    this.momentOscA.frequency.setTargetAtTime(440 + p * 7.5, now, 0.2);
-    this.momentOscB.frequency.setTargetAtTime(659.25 + p * 11.2, now, 0.2);
+    this.momentOscA.frequency.setTargetAtTime(440 + p * 7.5, now, 0.18);
+    this.momentOscB.frequency.setTargetAtTime(659.25 + p * 11.2 + detuneHz, now, 0.18);
   }
 
   /** Distinct 3-note celestial shimmer replacing time-of-day text toasts. */
@@ -819,6 +825,63 @@ export class NatureAudio {
       0.095,
       0.008,
     );
+  }
+
+  /** Warm 3-voice harmonic triad when closing or entering a resonated shrine triangle. */
+  playTriangleTriad(notes: readonly number[], gentle = false) {
+    const ctx = this.ready();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const gain = gentle ? 0.017 : 0.032;
+    const dur = gentle ? 2.8 : 4.2;
+    notes.forEach((f, i) => {
+      this.softTone(ctx, now + i * 0.14, f, dur, gain);
+      if (!gentle) this.bell(f * 2, i * 0.14 + 0.04, 0.02, 1.8);
+    });
+  }
+
+  /** Quick startled twin-chirp when a shy spirit orb flees from sprinting or heavy footsteps. */
+  playShyStartle() {
+    this.bell(1174.66, 0, 0.028, 0.35);
+    this.bell(1479.98, 0.07, 0.024, 0.42);
+    this.noiseBurst('highpass', 2400, 4600, 1.1, 0.024, 0.16, 0.008);
+  }
+
+  /**
+   * Stereo-panned harmonic ping for invisible-when-stared-at Echo Orbs.
+   * Converges from a suspended major 2nd into a pure crystalline fifth as proximity -> 1.
+   */
+  playEchoPing(pan: number, proximity: number, biomeIndex = 0) {
+    const ctx = this.ready();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const p = Math.max(0, Math.min(1, proximity));
+    const scale = BIOMES[biomeIndex]?.scale ?? PENTA;
+    const base = scale[Math.min(scale.length - 1, 2)] * 1.5;
+    const ratio = 1.122 + (1.5 - 1.122) * p; // major 2nd -> pure fifth
+
+    const panner = ctx.createStereoPanner ? ctx.createStereoPanner() : null;
+    if (panner) {
+      panner.pan.setValueAtTime(Math.max(-0.92, Math.min(0.92, pan)), now);
+      panner.connect(this.master);
+      panner.connect(this.reverb);
+    }
+    const dest = panner ?? this.master;
+
+    const peak = 0.014 + p * 0.026;
+    for (const [freq, delay] of [[base, 0], [base * ratio, 0.06]] as const) {
+      const osc = ctx.createOscillator();
+      const g = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, now + delay);
+      g.gain.setValueAtTime(0.0001, now + delay);
+      g.gain.linearRampToValueAtTime(peak, now + delay + 0.014);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + delay + 0.85);
+      osc.connect(g);
+      g.connect(dest);
+      osc.start(now + delay);
+      osc.stop(now + delay + 0.9);
+    }
   }
 
   /** Grand warm harmonic bloom when all six shrines are resonated. */
